@@ -167,13 +167,13 @@ pub const CONFIG_MENU_ITEM_COUNT: usize = 11;
 /// or reordering a `Podcast` field means updating every site that matches on a
 /// field number, as well as `WIZARD_STEPS` and these constants:
 ///
-/// - `Podcast::field_text`, `Podcast::field_bool`, `Podcast::field_stepper`,
-///   `Podcast::step_field` and `Podcast::field_applies` in `podcast/data.rs`
-/// - `podcast_editor_enter_edit_mode`, `podcast_editor_commit_edit`,
-///   `podcast_editor_toggle_bool` and `podcast_editor_restore_default`
+/// - `Podcast::field_text`, `Podcast::field_bool`, `Podcast::toggle_field`,
+///   `Podcast::field_stepper`, `Podcast::step_field` and `Podcast::field_applies`
+///   in `podcast/data.rs`
+/// - `podcast_editor_enter_edit_mode`, `podcast_editor_commit_edit` and
+///   `podcast_editor_restore_default`
 /// - `podcast_editor_reset_all_defaults`, which resets the template by name
-/// - `add_podcast_step_is_visible`, `add_podcast_commit_text` and
-///   `add_podcast_toggle_bool`
+/// - `add_podcast_step_is_visible` and `add_podcast_commit_text`
 /// - the field constants below, read by `ffmpeg_warning` in `ui/widgets.rs` and by
 ///   the typed speed in `podcast_editor.rs`
 /// - the `wizard_has_nineteen_steps` test

@@ -255,59 +255,7 @@ impl App {
 
     pub fn podcast_editor_toggle_bool(&mut self) {
         let fi = self.podcast_editor.list_state.selected().unwrap_or(0);
-        let p = &mut self.podcast_editor.working_copy;
-        let changed = match fi {
-            4 => {
-                p.overwrite_tags = !p.overwrite_tags;
-                true
-            }
-            5 => {
-                p.remove_images = !p.remove_images;
-                true
-            }
-            6 => {
-                p.remove_existing_tags = !p.remove_existing_tags;
-                true
-            }
-            7 => {
-                p.overwrite_album_name = !p.overwrite_album_name;
-                true
-            }
-            8 => {
-                p.overwrite_artist = !p.overwrite_artist;
-                true
-            }
-            9 => {
-                p.overwrite_file_name = !p.overwrite_file_name;
-                true
-            }
-            10 => {
-                p.convert_to_mp3 = !p.convert_to_mp3;
-                true
-            }
-            11 => {
-                p.overwrite_title = !p.overwrite_title;
-                true
-            }
-            12 => {
-                p.append_number_to_title = !p.append_number_to_title;
-                true
-            }
-            15 => {
-                p.trim_silences = !p.trim_silences;
-                true
-            }
-            16 => {
-                p.level_volume = !p.level_volume;
-                true
-            }
-            17 => {
-                p.mark_speed = !p.mark_speed;
-                true
-            }
-            _ => false,
-        };
-        if changed {
+        if self.podcast_editor.working_copy.toggle_field(fi) {
             self.podcast_editor.dirty = true;
         }
     }

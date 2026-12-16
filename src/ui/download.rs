@@ -110,10 +110,6 @@ fn visible_completed_items(
     visible_rows: usize,
     notice_width: usize,
 ) -> Vec<ListItem<'_>> {
-    if visible_rows == 0 {
-        return Vec::new();
-    }
-
     let min_completed = usize::from(!progress.completed.is_empty() && visible_rows > 1);
     let notice_budget = visible_rows - min_completed;
     let (notice_items, notice_lines) = tail_notice_items(progress, notice_budget, notice_width);
@@ -121,16 +117,14 @@ fn visible_completed_items(
     let completed_budget = visible_rows.saturating_sub(notice_lines);
     let completed_start = progress.completed.len().saturating_sub(completed_budget);
 
-    let mut items =
-        Vec::with_capacity((progress.completed.len() - completed_start) + notice_items.len());
-    for (offset, ep) in progress.completed[completed_start..].iter().enumerate() {
-        items.push(completed_episode_item(
-            ep,
-            progress.reencoding == Some(completed_start + offset),
-        ));
-    }
-    items.extend(notice_items);
-    items
+    progress
+        .completed
+        .iter()
+        .enumerate()
+        .skip(completed_start)
+        .map(|(row, ep)| completed_episode_item(ep, progress.reencoding == Some(row)))
+        .chain(notice_items)
+        .collect()
 }
 
 pub(super) fn draw_download_progress(frame: &mut Frame, app: &mut App) {
@@ -229,25 +223,13 @@ pub(super) fn draw_download_progress(frame: &mut Frame, app: &mut App) {
 
 #[cfg(test)]
 mod tests {
-    use ratatui::{Terminal, backend::TestBackend};
-
+    use super::super::drawn_rows;
     use super::*;
     use crate::app::test_app_one_podcast;
     use crate::podcast::{AudioEffects, DownloadEvent};
 
     fn download_rows(app: &mut App, width: u16, height: u16) -> Vec<String> {
-        let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("test backend");
-        terminal
-            .draw(|frame| draw_download_progress(frame, app))
-            .expect("draw");
-        let buffer = terminal.backend().buffer();
-        (0..buffer.area.height)
-            .map(|y| {
-                (0..buffer.area.width)
-                    .map(|x| buffer[(x, y)].symbol())
-                    .collect::<String>()
-            })
-            .collect()
+        drawn_rows(width, height, |frame| draw_download_progress(frame, app))
     }
 
     #[test]

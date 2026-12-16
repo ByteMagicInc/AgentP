@@ -296,22 +296,7 @@ impl App {
 
     /// Toggle the boolean value for the current wizard step.
     pub fn add_podcast_toggle_bool(&mut self) {
-        let p = &mut self.add_podcast.podcast;
-        match self.add_podcast.step {
-            4 => p.overwrite_tags = !p.overwrite_tags,
-            5 => p.remove_images = !p.remove_images,
-            6 => p.remove_existing_tags = !p.remove_existing_tags,
-            7 => p.overwrite_album_name = !p.overwrite_album_name,
-            8 => p.overwrite_artist = !p.overwrite_artist,
-            9 => p.overwrite_file_name = !p.overwrite_file_name,
-            10 => p.convert_to_mp3 = !p.convert_to_mp3,
-            11 => p.overwrite_title = !p.overwrite_title,
-            12 => p.append_number_to_title = !p.append_number_to_title,
-            15 => p.trim_silences = !p.trim_silences,
-            16 => p.level_volume = !p.level_volume,
-            17 => p.mark_speed = !p.mark_speed,
-            _ => {}
-        }
+        self.add_podcast.podcast.toggle_field(self.add_podcast.step);
     }
 
     /// Move the current step's stepper field by `delta` steps.

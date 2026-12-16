@@ -517,7 +517,7 @@ def speed():
         t.send(b"j")
         t.capture(700, expected=("Merge Conflict",))
         t.send(b"e")
-        t.capture(1200, expected=("Edit Podcast", "Playback Speed"))
+        t.capture(1200, expected=("> Merge Conflict", "Playback Speed"))
         t.send(b"G")
         t.send(b"kkk")
         t.capture(1000, expected=("< 1.0x >",))

@@ -143,6 +143,27 @@ impl Podcast {
         }
     }
 
+    /// Flips a bool field; returns whether `step` is one, so whether anything changed.
+    pub fn toggle_field(&mut self, step: usize) -> bool {
+        let field = match step {
+            4 => &mut self.overwrite_tags,
+            5 => &mut self.remove_images,
+            6 => &mut self.remove_existing_tags,
+            7 => &mut self.overwrite_album_name,
+            8 => &mut self.overwrite_artist,
+            9 => &mut self.overwrite_file_name,
+            10 => &mut self.convert_to_mp3,
+            11 => &mut self.overwrite_title,
+            12 => &mut self.append_number_to_title,
+            15 => &mut self.trim_silences,
+            16 => &mut self.level_volume,
+            17 => &mut self.mark_speed,
+            _ => return false,
+        };
+        *field = !*field;
+        true
+    }
+
     /// The value of a stepper field as the editor and wizard show it, such as `3` or `1.5x`.
     pub fn field_stepper(&self, step: usize) -> String {
         match step {
@@ -285,13 +306,13 @@ impl PlaybackSpeed {
     /// rather than rounded. Trailing zeros past two decimals, as in `1.500`, are
     /// harmless and allowed; one `x` may follow the number.
     pub fn parse(text: &str) -> Result<Self, String> {
+        let trimmed = text.trim();
         let invalid = || {
             format!(
                 "'{}' is not a speed from 0.5 to 3.0 with at most two decimals, such as 1.5 or 1.25",
-                text.trim()
+                trimmed
             )
         };
-        let trimmed = text.trim();
         let number = trimmed
             .strip_suffix(['x', 'X'])
             .unwrap_or(trimmed)
@@ -664,6 +685,27 @@ mod tests {
             effects("1.25", true, true),
             "re-encoded to MP3 at 1.25x, silences trimmed, volume levelled"
         );
+    }
+
+    #[test]
+    fn toggle_field_flips_each_bool_field_and_nothing_else() {
+        for step in 0..19 {
+            let mut podcast = Podcast::default();
+            let before = podcast.field_bool(step);
+            let toggled = podcast.toggle_field(step);
+            assert_eq!(
+                podcast.field_bool(step),
+                before != toggled,
+                "field {step} must read back flipped exactly when it toggled"
+            );
+            if !toggled {
+                assert_eq!(
+                    serde_json::to_value(&podcast).unwrap(),
+                    serde_json::to_value(Podcast::default()).unwrap(),
+                    "field {step} is not a bool, so nothing changes"
+                );
+            }
+        }
     }
 
     #[test]

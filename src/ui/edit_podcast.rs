@@ -297,23 +297,10 @@ pub(super) fn draw_podcast_editor(frame: &mut Frame, app: &mut App) {
 mod tests {
     use ratatui::{Terminal, backend::TestBackend};
 
+    use super::super::drawn_rows;
     use super::*;
     use crate::app::{PODCAST_FIELD_PLAYBACK_SPEED, test_app_one_podcast};
-
-    fn editor_rows(app: &mut App) -> Vec<String> {
-        let mut terminal = Terminal::new(TestBackend::new(100, 40)).expect("test backend");
-        terminal
-            .draw(|frame| draw_podcast_editor(frame, app))
-            .expect("draw");
-        let buffer = terminal.backend().buffer();
-        (0..buffer.area.height)
-            .map(|y| {
-                (0..buffer.area.width)
-                    .map(|x| buffer[(x, y)].symbol())
-                    .collect::<String>()
-            })
-            .collect()
-    }
+    use crate::podcast::PlaybackSpeed;
 
     #[test]
     fn playback_speed_row_shows_the_stepped_speed() {
@@ -324,7 +311,7 @@ mod tests {
             .select(Some(PODCAST_FIELD_PLAYBACK_SPEED));
         app.podcast_editor_step_field(1);
 
-        let rows = editor_rows(&mut app);
+        let rows = drawn_rows(100, 40, |frame| draw_podcast_editor(frame, &mut app));
         let speed_row = rows
             .iter()
             .find(|row| row.contains("Playback Speed"))
@@ -339,21 +326,10 @@ mod tests {
         for (field, ws) in WIZARD_STEPS.iter().enumerate() {
             let mut app = test_app_one_podcast();
             app.enter_podcast_editor_existing(0);
-            app.config.podcasts[0].playback_speed = crate::podcast::PlaybackSpeed::MAX;
-            app.podcast_editor.working_copy.playback_speed = crate::podcast::PlaybackSpeed::MAX;
+            app.config.podcasts[0].playback_speed = PlaybackSpeed::MAX;
+            app.podcast_editor.working_copy.playback_speed = PlaybackSpeed::MAX;
             app.podcast_editor.list_state.select(Some(field));
-            let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("test backend");
-            terminal
-                .draw(|frame| draw_podcast_editor(frame, &mut app))
-                .expect("draw");
-            let buffer = terminal.backend().buffer();
-            let rows: Vec<String> = (0..buffer.area.height)
-                .map(|y| {
-                    (0..buffer.area.width)
-                        .map(|x| buffer[(x, y)].symbol())
-                        .collect()
-                })
-                .collect();
+            let rows = drawn_rows(80, 24, |frame| draw_podcast_editor(frame, &mut app));
             let selected = format!("▸ {}", ws.label);
             let row = rows
                 .iter()

@@ -73,3 +73,20 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         draw_command_palette(frame, app);
     }
 }
+
+/// Draws one frame with `draw` on a `width` by `height` test terminal and returns
+/// each screen row as text.
+#[cfg(test)]
+fn drawn_rows(width: u16, height: u16, draw: impl FnOnce(&mut Frame)) -> Vec<String> {
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height))
+        .expect("test backend");
+    terminal.draw(draw).expect("draw");
+    let buffer = terminal.backend().buffer();
+    (0..buffer.area.height)
+        .map(|y| {
+            (0..buffer.area.width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect()
+        })
+        .collect()
+}

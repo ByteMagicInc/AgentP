@@ -277,8 +277,7 @@ fn render_mode_select_overlay(frame: &mut Frame, feed_error: Option<&str>) {
 
 #[cfg(test)]
 mod tests {
-    use ratatui::{Terminal, backend::TestBackend};
-
+    use super::super::drawn_rows;
     use crate::app::{WIZARD_STEPS, test_app_one_podcast};
     use crate::podcast::PlaybackSpeed;
 
@@ -293,18 +292,7 @@ mod tests {
                 continue;
             }
             app.add_podcast.step = step;
-            let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("test backend");
-            terminal
-                .draw(|frame| super::draw_add_podcast(frame, &mut app))
-                .expect("draw");
-            let buffer = terminal.backend().buffer();
-            let rows: Vec<String> = (0..buffer.area.height)
-                .map(|y| {
-                    (0..buffer.area.width)
-                        .map(|x| buffer[(x, y)].symbol())
-                        .collect()
-                })
-                .collect();
+            let rows = drawn_rows(80, 24, |frame| super::draw_add_podcast(frame, &mut app));
             let current = format!("▸ {}", ws.label);
             let row = rows
                 .iter()

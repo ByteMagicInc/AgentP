@@ -145,9 +145,10 @@ fn type_into_buffer(app: &mut App, context: KeyContext, code: KeyCode) {
 }
 
 /// Applies `action`, then re-checks for `ffmpeg` in the background whenever it
-/// turned on a setting that needs it in the editor or the wizard: Convert To MP3,
-/// or a Playback Speed other than 1.0x. Opening the wizard with a template that
-/// already uses `ffmpeg` counts too.
+/// turned on a setting that needs it in the editor or the wizard
+/// ([`Podcast::uses_ffmpeg`](podcast::Podcast::uses_ffmpeg): Convert To MP3 or an
+/// audio effect). Opening the wizard with a template that already uses `ffmpeg`
+/// counts too.
 fn apply_action(app: &mut App, action: Action, channels: &mut Channels) {
     let was_using_ffmpeg = editing_ffmpeg_settings(app);
     dispatch_action(app, action, channels);

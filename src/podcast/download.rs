@@ -183,14 +183,14 @@ pub async fn download_selected_episodes(
         let mut container = container;
         let mut episode_add = episode_add;
         if podcast.uses_ffmpeg() && container == AudioContainer::Unknown {
+            let mut skipped = skipped_ffmpeg_work(podcast);
+            skipped.push("tagging".to_string());
             let _ = tx.send(DownloadEvent::Warning {
                 message: format!(
                     "Episode {} is not a recognised audio format — saved as downloaded, \
                         without {}",
                     feed_index,
-                    join_alternatives(
-                        &[skipped_ffmpeg_work(podcast), vec!["tagging".into()]].concat()
-                    )
+                    join_alternatives(&skipped)
                 ),
             });
             continue;
@@ -508,7 +508,7 @@ impl Reencode {
         if self.effects.level_volume {
             filters.push(LEVEL_VOLUME_FILTER.to_string());
         }
-        let hundredths = u32::from(self.effects.speed.hundredths());
+        let hundredths = self.effects.speed.hundredths();
         match hundredths {
             100 => {}
             0..=200 => filters.push(format!("atempo={}", f64::from(hundredths) / 100.0)),
@@ -560,22 +560,45 @@ fn reencoded_path(source: &Path, speed_mark: Option<&str>) -> PathBuf {
     source.with_file_name(format!("{}{}.mp3", stem, mark))
 }
 
+/// Each setting of `podcast` in use that needs `ffmpeg`, in field order: the work
+/// it asks for, worded to follow "without", and how to turn it off, worded to
+/// follow "install ffmpeg, or".
+fn ffmpeg_settings_in_use(podcast: &Podcast) -> Vec<(String, &'static str)> {
+    let speed = podcast.playback_speed;
+    [
+        (
+            podcast.convert_to_mp3,
+            "converting to MP3".to_string(),
+            "turn off Convert To MP3",
+        ),
+        (
+            !speed.is_normal(),
+            format!("changing its speed to {}", speed),
+            "set Playback Speed to 1.0x",
+        ),
+        (
+            podcast.trim_silences,
+            "trimming silences".to_string(),
+            "turn off Trim Silences",
+        ),
+        (
+            podcast.level_volume,
+            "levelling the volume".to_string(),
+            "turn off Level Volume",
+        ),
+    ]
+    .into_iter()
+    .filter(|(in_use, ..)| *in_use)
+    .map(|(_, work, turn_off)| (work, turn_off))
+    .collect()
+}
+
 /// The steps `ffmpeg` would have taken on an episode, each worded to follow "without".
 fn skipped_ffmpeg_work(podcast: &Podcast) -> Vec<String> {
-    let mut work = Vec::new();
-    if podcast.convert_to_mp3 {
-        work.push("converting to MP3".to_string());
-    }
-    if !podcast.playback_speed.is_normal() {
-        work.push(format!("changing its speed to {}", podcast.playback_speed));
-    }
-    if podcast.trim_silences {
-        work.push("trimming silences".to_string());
-    }
-    if podcast.level_volume {
-        work.push("levelling the volume".to_string());
-    }
-    work
+    ffmpeg_settings_in_use(podcast)
+        .into_iter()
+        .map(|(work, _)| work)
+        .collect()
 }
 
 /// `items` joined as alternatives: `a`, `a or b`, `a, b or c`.
@@ -594,24 +617,13 @@ fn ffmpeg_missing_message(podcast: &Podcast) -> String {
             — install ffmpeg or turn off Convert To MP3"
             .to_string();
     }
-    let mut settings = Vec::new();
-    if podcast.convert_to_mp3 {
-        settings.push("turn off Convert To MP3".to_string());
-    }
-    if !podcast.playback_speed.is_normal() {
-        settings.push("set Playback Speed to 1.0x".to_string());
-    }
-    if podcast.trim_silences {
-        settings.push("turn off Trim Silences".to_string());
-    }
-    if podcast.level_volume {
-        settings.push("turn off Level Volume".to_string());
-    }
+    let (work, turn_off): (Vec<String>, Vec<&str>) =
+        ffmpeg_settings_in_use(podcast).into_iter().unzip();
     format!(
         "ffmpeg was not found on PATH, so episodes are saved as downloaded, without {} \
             — install ffmpeg, or {}",
-        join_alternatives(&skipped_ffmpeg_work(podcast)),
-        settings.join(" and ")
+        join_alternatives(&work),
+        turn_off.join(" and ")
     )
 }
 
