@@ -85,17 +85,22 @@ pub(super) fn draw_download_progress(frame: &mut Frame, app: &mut App) {
         .iter()
         .enumerate()
         .map(|(row, name)| {
-            let converted = progress.converted.contains(&row);
+            let converted = progress
+                .converted
+                .iter()
+                .find(|(converted_row, _)| *converted_row == row)
+                .map(|(_, effects)| effects.reencode_label());
             let tagged = match (converted, progress.tagged.contains(&row)) {
-                (true, true) => "  converted to MP3 · tagged",
-                (true, false) => "  converted to MP3",
-                (false, true) => "  tagged",
-                (false, false) => "",
+                (Some(converted), true) => format!("  {} · tagged", converted),
+                (Some(converted), false) => format!("  {}", converted),
+                (None, true) => "  tagged".to_string(),
+                (None, false) if progress.reencoding == Some(row) => "  re-encoding…".to_string(),
+                (None, false) => String::new(),
             };
             ListItem::new(Line::from(vec![
                 Span::styled("  + ", Style::default().fg(CHECK_ON)),
                 Span::styled(name.clone(), Style::default().fg(TEXT)),
-                Span::styled(tagged.to_string(), Style::default().fg(ACCENT_DIM).italic()),
+                Span::styled(tagged, Style::default().fg(ACCENT_DIM).italic()),
             ]))
         })
         .collect();

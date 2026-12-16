@@ -44,7 +44,7 @@
 > [!TIP]
 > Alpine and other minimal Linux distributions can use the fully static `x86_64-unknown-linux-musl` build.
 
-Installing [ffmpeg](https://ffmpeg.org/download.html) is recommended but optional (`brew install ffmpeg`, `scoop install ffmpeg`, or your distribution's package). AgentP needs it only for **Convert To MP3**, an off-by-default setting that re-encodes episodes a feed serves as M4A or other non-MP3 audio. Homebrew and Scoop mention ffmpeg after installing AgentP but do not install it. Without ffmpeg, everything else works and those episodes keep their original format.
+Installing [ffmpeg](https://ffmpeg.org/download.html) is recommended but optional (`brew install ffmpeg`, `scoop install ffmpeg`, or your distribution's package). AgentP needs it only for **Convert To MP3**, an off-by-default setting that re-encodes episodes a feed serves as M4A or other non-MP3 audio, and for the audio effects: a **Playback Speed** other than 1.0x, **Trim Silences** and **Level Volume**. Homebrew and Scoop mention ffmpeg after installing AgentP but do not install it. Without ffmpeg, everything else works and episodes are saved as downloaded.
 
 ## Quick start
 
@@ -244,7 +244,7 @@ The menu has eleven rows: **Add New Podcast**, **Download Folder**, **Default Mo
 | `↑` / `k` / `Backspace` on a yes/no or numeric step | Previous step |
 | `Backspace` on an empty text step | Previous step |
 | `Space` | Toggle a yes/no step |
-| `←` / `-`, `→` / `+` | Adjust the leading-zeros count |
+| `←` / `-`, `→` / `+` | Adjust the leading-zeros count, or the playback speed by 0.05x |
 | `Ctrl+V` | Paste into a text step |
 | `Esc` | Cancel the wizard, or cancel an in-flight feed fetch |
 
@@ -253,10 +253,10 @@ The menu has eleven rows: **Add New Podcast**, **Download Folder**, **Default Mo
 | Key | Action |
 |---|---|
 | `j` / `↓`, `k` / `↑` | Move between fields |
-| `Enter` | Edit a text field or toggle a yes/no field |
-| `Enter` / `Esc` while editing text | Commit or cancel the edit |
+| `Enter` | Edit a text field, type an exact playback speed such as `1.37`, or toggle a yes/no field |
+| `Enter` / `Esc` while editing text | Commit or cancel the edit; a speed out of range stays open with the reason shown |
 | `Space` | Toggle a yes/no field |
-| `←` / `-`, `→` / `+` | Adjust the leading-zeros count |
+| `←` / `-`, `→` / `+` | Adjust the leading-zeros count, or the playback speed by 0.05x (a typed speed snaps to the next step) |
 | `r` | Restore the current field to its built-in default |
 | `R` | Reset every yes/no and numeric field to built-in defaults (template editor only) |
 | `s` | Save |
@@ -307,6 +307,8 @@ agentp config show
 agentp config set --download-dir ~/Podcasts
 agentp config set --default-mode cli
 agentp config set --banner-style ascii
+agentp config set --default-playback-speed 1.5
+agentp config set --default-trim-silences true --default-level-volume true --default-mark-speed true
 agentp config path
 
 agentp open downloads
@@ -348,13 +350,17 @@ Each entry in `podcasts.json` has the same shape as `default_podcast` plus its i
 | `convert_to_mp3` | `--convert-to-mp3` | Re-encode episodes served as M4A, AAC, Ogg, FLAC, or WAV to MP3 with ffmpeg; off by default, which keeps the feed's original format. Needs ffmpeg on `PATH`, and the re-encode is lossy |
 | `append_number_to_title` | `--append-number-to-title` | Prefix the title tag with the episode number |
 | `leading_zeros_amount` | `--leading-zeros-amount` | Zero-padding for that number; `3` pads to four digits (`0001`), `0` disables |
+| `playback_speed` | `--playback-speed` | Speed episodes up or slow them down, from `0.5` to `3.0` with up to two decimals (the TUI arrows step by `0.05`), keeping the pitch; `1.0` (the default) leaves them untouched. Any other speed re-encodes every episode to MP3 with ffmpeg, so it needs ffmpeg on `PATH` and is lossy. The CLI also takes `1.5x` |
+| `trim_silences` | `--trim-silences` | Shorten pauses longer than about 0.6 s to about 0.6 s, like a podcast app's smart speed; works at any speed. Re-encodes to MP3 with ffmpeg |
+| `level_volume` | `--level-volume` | Even out loud and quiet stretches so every voice is easy to hear. Re-encodes to MP3 with ffmpeg |
+| `mark_speed` | `--mark-speed` | Append the speed to the file name and the written title tag, such as `Episode (1.5x)`; applies only when `playback_speed` is not `1.0`, and the TUI shows it only then |
 
 > [!NOTE]
 > Older configs that use `override_*`, `leading_zeros_to_title`, `remove_image`, or `create_new_tags` still load. AgentP rewrites them with the current key names the next time it saves.
 
 ### New-podcast defaults
 
-The `default_podcast` block in `config.json` is copied into every podcast you create, whether through the TUI wizard or `agentp podcast add`. Edit it from **New Podcast Defaults** in the TUI config menu or directly in the file. Changing the template does not touch podcasts that already exist.
+The `default_podcast` block in `config.json` is copied into every podcast you create, whether through the TUI wizard or `agentp podcast add`. Edit it from **New Podcast Defaults** in the TUI config menu or directly in the file; `agentp config set` takes `--default-playback-speed`, `--default-trim-silences`, `--default-level-volume` and `--default-mark-speed` to set its audio settings from the CLI. Changing the template does not touch podcasts that already exist.
 
 ### Download layout
 
@@ -369,11 +375,13 @@ Downloads are organized by album name, which falls back to the podcast name when
 
 By default an episode keeps the format the feed serves, so a feed that mixes formats, as Latent Space does, gives you some `<episode>.m4a` files. Turn on `convert_to_mp3` and every episode lands as `.mp3` once its conversion succeeds. It still keeps its original format when ffmpeg is missing, when the conversion fails, or when AgentP cannot identify the file's format.
 
+The audio effects (a `playback_speed` other than `1.0`, `trim_silences` and `level_volume`) re-encode every episode, MP3 included, to `.mp3` in one ffmpeg pass, whether or not `convert_to_mp3` is on. Silences are trimmed first (`silenceremove`: a pause quieter than -45 dB that lasts longer than about 0.6 s is shortened to about 0.6 s, and shorter pauses are left alone), then the volume is levelled (`dynaudnorm`), then the tempo changes (`atempo`, which keeps the pitch; speeds above 2.0x chain two filters so no audio is skipped). When the timing changes, by speed or trimmed silences, chapter markers and the ID3 length tag are dropped, because ffmpeg would keep their original times; levelling alone keeps them. With `mark_speed` on, a changed speed is appended to the file name and the written title, so `episode.mp3` becomes `episode (1.5x).mp3` and the original is deleted. Everything else follows Convert To MP3 below: the same encoder and safeguards, an unidentified file is saved as downloaded, and a missing ffmpeg or a failed run is a warning that keeps the original as downloaded. The download log shows what each episode got, such as `re-encoded to MP3 at 1.25x, silences trimmed, volume levelled`.
+
 Without `overwrite_file_name`, the filename is the last path segment of the episode's enclosure URL (hosts that wrap the real file URL inside a redirect link, such as Anchor, are unwrapped), falling back to the final response URL and then `default.<ext>`. With it, the file is renamed to `<sanitized episode title>.<ext>`. Downloading an episode again overwrites the existing file.
 
 AgentP checks the first bytes of each download to find its real format rather than trusting the URL or the server's `Content-Type`. A URL's extension is kept only when it is an audio extension matching that format (`mp3` for MP3; `m4a`, `m4b`, or `mp4` for MP4 audio; `aac` for raw AAC; `ogg`, `oga`, or `opus` for Ogg; `flac`; `wav`). Otherwise `<ext>` is the format's default (`mp3`, `m4a`, `aac`, `ogg`, `flac`, or `wav`; `mp3` for an unrecognised format), and a kept URL file name with any other extension gets that default appended, so a feed cannot make AgentP save an episode as, say, an `.exe`.
 
-With `convert_to_mp3` on, AgentP saves an M4A, AAC, Ogg, FLAC, or WAV download under that name, re-encodes it with ffmpeg to the same name ending in `.mp3` (LAME VBR quality 4, about 130–165 kbps, keeping cover art and the feed's metadata; a video episode keeps only its audio), and then deletes the original. A download AgentP cannot identify as one of those formats is never handed to ffmpeg; it is saved as downloaded, with a notice. AgentP also tells ffmpeg the input format rather than letting it guess, and limits it to local files, so a feed cannot pass off a playlist as an episode to make ffmpeg fetch URLs or read other files. That narrows what an untrusted download can do but does not sandbox ffmpeg. A missing ffmpeg is reported once per download run and a failed conversion once per episode, both as warnings: the original file is kept and tagged as below, and `agentp download` still exits successfully. Turning the setting on in the TUI shows a warning beside it while ffmpeg is missing, and `podcast add` and `podcast edit` print one; neither stops you saving. `agentp config show` reports whether ffmpeg was found. Raw AAC or FLAC that starts with an ID3 tag is recognised as AAC or FLAC, not MP3, so it is converted too. A conversion still running after 20 minutes is stopped and the original kept. Conversion takes several seconds per episode; stopping AgentP mid-conversion can leave a `<episode>.mp3.part` file beside the original, which the next download of that episode replaces.
+With `convert_to_mp3` on, AgentP saves an M4A, AAC, Ogg, FLAC, or WAV download under that name, re-encodes it with ffmpeg to the same name ending in `.mp3` (LAME VBR quality 4, about 130–165 kbps, keeping cover art and the feed's metadata; a video episode keeps only its audio), and then deletes the original. A download AgentP cannot identify as one of those formats is never handed to ffmpeg; it is saved as downloaded, with a notice. AgentP also tells ffmpeg the input format rather than letting it guess, and limits it to local files, so a feed cannot pass off a playlist as an episode to make ffmpeg fetch URLs or read other files. That narrows what an untrusted download can do but does not sandbox ffmpeg. A missing ffmpeg is reported once per download run and a failed conversion once per episode, both as warnings: the original file is kept and tagged as below, and `agentp download` still exits successfully. Turning the setting on in the TUI shows a warning beside it while ffmpeg is missing, and `podcast add` and `podcast edit` print one; neither stops you saving. `agentp config show` reports whether ffmpeg was found. Raw AAC or FLAC that starts with an ID3 tag is recognised as AAC or FLAC, not MP3, so it is converted too. A conversion still running after 20 minutes is stopped and the original kept. Conversion takes several seconds per episode, and with every audio effect on, roughly half a minute per hour of audio; the download screen marks the episode `re-encoding…` meanwhile, and the CLI prints `Re-encoding:`. Stopping AgentP mid-conversion can leave a `<episode>.mp3.part` file beside the original, which the next download of that episode replaces.
 
 When `overwrite_tags` is on, AgentP writes the title, album, and artist plus album-artist tags that you have enabled and leaves every other tag alone. MP3 files, converted ones included, get ID3 frames. With `convert_to_mp3` off, or when conversion could not run, M4A files get MP4 metadata atoms, and raw AAC and other formats are saved untagged, with a notice in the download log when tagging or image removal is on. Turn on `remove_existing_tags` to discard the source file's tag first, which helps when a host embeds large metadata blocks that confuse players.
 
@@ -385,7 +393,7 @@ When `overwrite_tags` is on, AgentP writes the title, album, and artist plus alb
 - **`... (internet-filter/proxy) blocked URL ...`** while downloading — the host answered with an HTML or text page instead of audio. This usually means a proxy or content filter intercepted the request, or the host rejected AgentP's `User-Agent`. Check the filter, or set `user_agent` on that podcast (`agentp podcast edit --podcast N --user-agent "..."`).
 - **`... (internet-filter/proxy) blocked URL ...`** when adding a podcast or loading its episodes — the feed request was redirected to another host that answered with a web page instead of RSS, the signature of a content filter. Ask for the feed's host to be allowed; `user_agent` applies only to audio downloads and does not change feed requests.
 - **A feed adds fine but every download fails** — some hosts (Buzzsprout's CDN, for example) refuse anonymous clients. AgentP sends `AgentP/<version>` by default; a browser-style `user_agent` on the podcast usually resolves it.
-- **`ffmpeg was not found on PATH`** — **Convert To MP3** is on for that podcast but ffmpeg is not installed, so episodes keep their original format. Install ffmpeg, or turn the setting off (`agentp podcast edit --podcast N --convert-to-mp3 false`) to stop the warning.
+- **`ffmpeg was not found on PATH`** — **Convert To MP3**, **Trim Silences** or **Level Volume** is on, or **Playback Speed** is not 1.0x, for that podcast but ffmpeg is not installed, so episodes are saved as downloaded. Install ffmpeg, or turn the settings off (`agentp podcast edit --podcast N --convert-to-mp3 false`, `--playback-speed 1.0`, `--trim-silences false` or `--level-volume false`) to stop the warning.
 - **`Episode index N is out of range`** — indices follow the feed's item order, counting up from its last item, so `1` is the oldest episode only when the feed lists newest first, as most do. Run `agentp podcast episodes --podcast N` to see the current numbering.
 - **Start over** — delete `config.json` and `podcasts.json` from the directory printed by `agentp config path`. The next launch recreates both, including the demo podcasts.
 

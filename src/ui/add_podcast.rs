@@ -52,11 +52,15 @@ pub(super) fn draw_add_podcast(frame: &mut Frame, app: &mut App) {
     frame.render_widget(title, chunks[0]);
 
     let p = &app.add_podcast.podcast;
+    let body_block = styled_block("New Podcast");
+    let body_area = body_block.inner(chunks[1]);
 
     let mut lines: Vec<Line> = Vec::new();
+    let mut focus = 0..0;
 
     for (si, ws) in visible_steps {
         let is_current = si == step;
+        let row_start = lines.len();
         let is_done = si < step;
         let is_upcoming = si > step;
 
@@ -101,13 +105,14 @@ pub(super) fn draw_add_podcast(frame: &mut Frame, app: &mut App) {
                         txt.to_string(),
                         Style::default().fg(color).bold(),
                     ));
-                    spans.extend(convert_to_mp3_warning(p, si));
+                    spans.extend(ffmpeg_warning(p, si));
                 }
-                WizardStepKind::Usize => {
+                WizardStepKind::Stepper => {
                     spans.push(Span::styled(
-                        format!("< {} >", p.leading_zeros_amount),
+                        format!("< {} >", p.field_stepper(si)),
                         Style::default().fg(HIGHLIGHT).bold(),
                     ));
+                    spans.extend(ffmpeg_warning(p, si));
                 }
             }
         } else if is_done {
@@ -125,13 +130,14 @@ pub(super) fn draw_add_podcast(frame: &mut Frame, app: &mut App) {
                         ("no", TEXT_DIM)
                     };
                     spans.push(Span::styled(txt.to_string(), Style::default().fg(color)));
-                    spans.extend(convert_to_mp3_warning(p, si));
+                    spans.extend(ffmpeg_warning(p, si));
                 }
-                WizardStepKind::Usize => {
+                WizardStepKind::Stepper => {
                     spans.push(Span::styled(
-                        p.leading_zeros_amount.to_string(),
+                        p.field_stepper(si),
                         Style::default().fg(ACCENT_DIM),
                     ));
+                    spans.extend(ffmpeg_warning(p, si));
                 }
             }
         } else if is_upcoming {
@@ -150,9 +156,9 @@ pub(super) fn draw_add_podcast(frame: &mut Frame, app: &mut App) {
                     let txt = if val { "(yes)" } else { "(no)" };
                     spans.push(Span::styled(txt.to_string(), Style::default().fg(BORDER)));
                 }
-                WizardStepKind::Usize => {
+                WizardStepKind::Stepper => {
                     spans.push(Span::styled(
-                        format!("({})", p.leading_zeros_amount),
+                        format!("({})", p.field_stepper(si)),
                         Style::default().fg(BORDER),
                     ));
                 }
@@ -168,7 +174,7 @@ pub(super) fn draw_add_podcast(frame: &mut Frame, app: &mut App) {
                 "optional — "
             };
             let indent = 7usize;
-            let avail = (chunks[1].width as usize).saturating_sub(indent + 2);
+            let avail = (body_area.width as usize).saturating_sub(indent);
             let chunks_text = wrap_words(ws.hint, avail.saturating_sub(hint_prefix.len()));
             let mut first = true;
             for chunk in chunks_text {
@@ -187,6 +193,7 @@ pub(super) fn draw_add_podcast(frame: &mut Frame, app: &mut App) {
                 spans.push(Span::styled(chunk, Style::default().fg(GAUGE_FG).italic()));
                 lines.push(Line::from(spans));
             }
+            focus = row_start..lines.len();
         }
     }
 
@@ -201,7 +208,9 @@ pub(super) fn draw_add_podcast(frame: &mut Frame, app: &mut App) {
         ]));
     }
 
-    let body = Paragraph::new(lines).block(styled_block("New Podcast"));
+    let body = Paragraph::new(lines)
+        .scroll((scroll_to_show(focus, body_area.height), 0))
+        .block(body_block);
     frame.render_widget(body, chunks[1]);
 
     if app.add_podcast.mode_select {
@@ -264,4 +273,47 @@ fn render_mode_select_overlay(frame: &mut Frame, feed_error: Option<&str>) {
             .padding(Padding::horizontal(1)),
     );
     frame.render_widget(dialog, dialog_area);
+}
+
+#[cfg(test)]
+mod tests {
+    use ratatui::{Terminal, backend::TestBackend};
+
+    use crate::app::{WIZARD_STEPS, test_app_one_podcast};
+    use crate::podcast::PlaybackSpeed;
+
+    #[test]
+    fn every_step_scrolls_into_view_on_a_small_terminal() {
+        for (step, ws) in WIZARD_STEPS.iter().enumerate() {
+            let mut app = test_app_one_podcast();
+            app.enter_add_podcast();
+            app.add_podcast.mode_select = false;
+            app.add_podcast.podcast.playback_speed = PlaybackSpeed::MAX;
+            if !app.add_podcast_step_is_visible(step) {
+                continue;
+            }
+            app.add_podcast.step = step;
+            let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("test backend");
+            terminal
+                .draw(|frame| super::draw_add_podcast(frame, &mut app))
+                .expect("draw");
+            let buffer = terminal.backend().buffer();
+            let rows: Vec<String> = (0..buffer.area.height)
+                .map(|y| {
+                    (0..buffer.area.width)
+                        .map(|x| buffer[(x, y)].symbol())
+                        .collect()
+                })
+                .collect();
+            let current = format!("▸ {}", ws.label);
+            let row = rows
+                .iter()
+                .position(|row| row.contains(&current))
+                .unwrap_or_else(|| panic!("{current} is off screen"));
+            assert!(
+                rows[row + 1].contains("optional") || rows[row + 1].contains("required"),
+                "{current}'s hint is off screen"
+            );
+        }
+    }
 }

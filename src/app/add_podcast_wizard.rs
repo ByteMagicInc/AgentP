@@ -12,7 +12,7 @@ use super::state::*;
 pub enum WizardStepKind {
     Text,
     Bool,
-    Usize,
+    Stepper,
 }
 
 /// Definition of a single step in the add-podcast wizard.
@@ -107,7 +107,31 @@ pub const WIZARD_STEPS: &[WizardStep] = &[
         label: "Leading Zeros Amount",
         hint: "Number of zeros before the episode number — e.g. 3 gives 0001, 0002 (0 = off)",
         required: false,
-        kind: WizardStepKind::Usize,
+        kind: WizardStepKind::Stepper,
+    },
+    WizardStep {
+        label: "Playback Speed",
+        hint: "Speed episodes up or slow them down, from 0.5x to 3.0x in steps of 0.05x, keeping the voice's pitch — in Edit Podcast, Enter types an exact speed such as 1.37; re-encodes to MP3 (lossy) and needs ffmpeg on PATH; 1.0x leaves episodes untouched",
+        required: false,
+        kind: WizardStepKind::Stepper,
+    },
+    WizardStep {
+        label: "Trim Silences",
+        hint: "Shorten pauses longer than about 0.6 s to about 0.6 s, like a podcast app's smart speed — re-encodes to MP3 and needs ffmpeg on PATH",
+        required: false,
+        kind: WizardStepKind::Bool,
+    },
+    WizardStep {
+        label: "Level Volume",
+        hint: "Even out loud and quiet stretches so every voice is easy to hear — re-encodes to MP3 and needs ffmpeg on PATH",
+        required: false,
+        kind: WizardStepKind::Bool,
+    },
+    WizardStep {
+        label: "Mark Speed",
+        hint: "Add the speed to the file name and the written title tag, such as \"Episode (1.5x)\" — only when the speed is not 1.0x and the re-encode succeeded",
+        required: false,
+        kind: WizardStepKind::Bool,
     },
     WizardStep {
         label: "User-Agent",
@@ -150,7 +174,8 @@ impl App {
     pub fn add_podcast_step_is_visible(&self, step: usize) -> bool {
         let p = &self.add_podcast.podcast;
         match step {
-            0..=5 | 10 | 14 => true,
+            0..=5 | 10 | 14..=16 | 18 => true,
+            PODCAST_FIELD_MARK_SPEED => p.field_applies(step),
             6..=9 | 11 => p.overwrite_tags,
             12 => p.overwrite_tags && p.overwrite_title,
             13 => p.overwrite_tags && p.overwrite_title && p.append_number_to_title,
@@ -171,7 +196,7 @@ impl App {
             1 => self.add_podcast.podcast.name = buf,
             2 => self.add_podcast.podcast.album_name = buf,
             3 => self.add_podcast.podcast.artist = buf,
-            14 => self.add_podcast.podcast.user_agent = buf,
+            18 => self.add_podcast.podcast.user_agent = buf,
             _ => {}
         }
     }
@@ -282,16 +307,18 @@ impl App {
             10 => p.convert_to_mp3 = !p.convert_to_mp3,
             11 => p.overwrite_title = !p.overwrite_title,
             12 => p.append_number_to_title = !p.append_number_to_title,
+            15 => p.trim_silences = !p.trim_silences,
+            16 => p.level_volume = !p.level_volume,
+            17 => p.mark_speed = !p.mark_speed,
             _ => {}
         }
     }
 
-    /// Adjust the leading-zeros value by the given delta.
-    pub fn add_podcast_adjust_usize(&mut self, delta: i64) {
-        if self.add_podcast.step == PODCAST_FIELD_USIZE {
-            let current = self.add_podcast.podcast.leading_zeros_amount as i64;
-            self.add_podcast.podcast.leading_zeros_amount = (current + delta).max(0) as usize;
-        }
+    /// Move the current step's stepper field by `delta` steps.
+    pub fn add_podcast_step_field(&mut self, delta: i64) {
+        self.add_podcast
+            .podcast
+            .step_field(self.add_podcast.step, delta);
     }
 
     /// Save the new podcast to config and return to the podcast list.
@@ -317,13 +344,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn wizard_has_fifteen_steps() {
-        assert_eq!(WIZARD_STEPS.len(), 15);
+    fn wizard_has_nineteen_steps() {
+        assert_eq!(WIZARD_STEPS.len(), 19);
     }
 
     #[test]
     fn wizard_steps_match_field_index_constants() {
-        use crate::app::{PODCAST_FIELD_BOOL_START, PODCAST_FIELD_COUNT, PODCAST_FIELD_USIZE};
+        use crate::app::{
+            PODCAST_FIELD_BOOL_START, PODCAST_FIELD_CONVERT_TO_MP3, PODCAST_FIELD_COUNT,
+            PODCAST_FIELD_LEADING_ZEROS, PODCAST_FIELD_LEVEL_VOLUME, PODCAST_FIELD_MARK_SPEED,
+            PODCAST_FIELD_PLAYBACK_SPEED, PODCAST_FIELD_TRIM_SILENCES,
+        };
         assert_eq!(WIZARD_STEPS.len(), PODCAST_FIELD_COUNT);
         assert_eq!(
             WIZARD_STEPS
@@ -345,24 +376,36 @@ mod tests {
                 "Write Title Tag",
                 "Append Number To Title",
                 "Leading Zeros Amount",
+                "Playback Speed",
+                "Trim Silences",
+                "Level Volume",
+                "Mark Speed",
                 "User-Agent",
             ]
         );
+        for (field, label) in [
+            (PODCAST_FIELD_CONVERT_TO_MP3, "Convert To MP3"),
+            (PODCAST_FIELD_LEADING_ZEROS, "Leading Zeros Amount"),
+            (PODCAST_FIELD_PLAYBACK_SPEED, "Playback Speed"),
+            (PODCAST_FIELD_TRIM_SILENCES, "Trim Silences"),
+            (PODCAST_FIELD_LEVEL_VOLUME, "Level Volume"),
+            (PODCAST_FIELD_MARK_SPEED, "Mark Speed"),
+        ] {
+            assert_eq!(WIZARD_STEPS[field].label, label);
+        }
         assert!(
             WIZARD_STEPS[..PODCAST_FIELD_BOOL_START]
                 .iter()
                 .all(|ws| ws.kind == WizardStepKind::Text),
             "the identity fields before PODCAST_FIELD_BOOL_START must all be Text"
         );
-        assert!(
-            WIZARD_STEPS[PODCAST_FIELD_BOOL_START..PODCAST_FIELD_USIZE]
-                .iter()
-                .all(|ws| ws.kind == WizardStepKind::Bool),
-            "fields in the bool range must all be Bool"
-        );
+        let steppers: Vec<usize> = (0..PODCAST_FIELD_COUNT)
+            .filter(|&field| WIZARD_STEPS[field].kind == WizardStepKind::Stepper)
+            .collect();
         assert_eq!(
-            WIZARD_STEPS[PODCAST_FIELD_USIZE].kind,
-            WizardStepKind::Usize
+            steppers,
+            [PODCAST_FIELD_LEADING_ZEROS, PODCAST_FIELD_PLAYBACK_SPEED],
+            "Podcast::field_stepper and step_field handle exactly these"
         );
         let last = PODCAST_FIELD_COUNT - 1;
         assert_eq!(
@@ -380,7 +423,7 @@ mod tests {
             remove_images: true,
             ..Podcast::default()
         };
-        assert_eq!(p.field_text(14), "Custom/1.0");
+        assert_eq!(p.field_text(18), "Custom/1.0");
         assert!(p.field_bool(5), "remove_images must read true at index 5");
         assert!(
             !p.field_bool(4),
@@ -492,14 +535,76 @@ mod tests {
         );
 
         assert!(!app.add_podcast_next());
-        assert_eq!(app.add_podcast.step, 14);
+        assert_eq!(
+            WIZARD_STEPS[app.add_podcast.step].label, "Playback Speed",
+            "speed is not a tag option, so it stays visible with tags off"
+        );
+
+        assert!(!app.add_podcast_next());
+        assert_eq!(WIZARD_STEPS[app.add_podcast.step].label, "Trim Silences");
+        assert!(!app.add_podcast_next());
+        assert_eq!(WIZARD_STEPS[app.add_podcast.step].label, "Level Volume");
+
+        assert!(!app.add_podcast_next());
+        assert_eq!(
+            app.add_podcast.step, 18,
+            "Mark Speed is skipped at 1.0x, so User-Agent comes next"
+        );
 
         app.add_podcast.text_buffer = "Custom/1.0".into();
         assert!(app.add_podcast_next());
         assert_eq!(app.add_podcast.podcast.user_agent, "Custom/1.0");
 
         app.add_podcast_prev();
-        assert_eq!(app.add_podcast.step, 10);
+        assert_eq!(app.add_podcast.step, 16);
+    }
+
+    #[test]
+    fn mark_speed_step_shows_only_once_the_speed_changes() {
+        let mut app = test_app();
+        app.enter_add_podcast();
+        assert!(!app.add_podcast_step_is_visible(17));
+
+        app.add_podcast.step = 14;
+        app.add_podcast_step_field(1);
+        assert!(app.add_podcast_step_is_visible(17));
+
+        app.add_podcast.step = 16;
+        assert!(!app.add_podcast_next());
+        assert_eq!(WIZARD_STEPS[app.add_podcast.step].label, "Mark Speed");
+        app.add_podcast_toggle_bool();
+        assert!(app.add_podcast.podcast.mark_speed);
+    }
+
+    #[test]
+    fn effect_steps_toggle_their_own_fields() {
+        let mut app = test_app();
+        app.enter_add_podcast();
+
+        app.add_podcast.step = 15;
+        app.add_podcast_toggle_bool();
+        app.add_podcast.step = 16;
+        app.add_podcast_toggle_bool();
+
+        assert!(app.add_podcast.podcast.trim_silences);
+        assert!(app.add_podcast.podcast.level_volume);
+        assert!(!app.add_podcast.podcast.mark_speed);
+    }
+
+    #[test]
+    fn playback_speed_step_moves_by_five_hundredths() {
+        let mut app = test_app();
+        app.enter_add_podcast();
+        app.add_podcast.step = 14;
+
+        app.add_podcast_step_field(1);
+        app.add_podcast_step_field(1);
+
+        assert_eq!(app.add_podcast.podcast.playback_speed.hundredths(), 110);
+        assert_eq!(
+            app.add_podcast.podcast.leading_zeros_amount,
+            Podcast::default().leading_zeros_amount
+        );
     }
 
     #[test]
@@ -516,7 +621,7 @@ mod tests {
     }
 
     #[test]
-    fn user_agent_follows_the_last_enabled_tag_step() {
+    fn playback_speed_follows_the_last_enabled_tag_step() {
         for (overwrite_title, append_number_to_title, last_tag_step) in
             [(false, true, 11), (true, false, 12), (true, true, 13)]
         {
@@ -529,6 +634,8 @@ mod tests {
 
             assert!(!app.add_podcast_next());
             assert_eq!(app.add_podcast.step, 14);
+            assert!(!app.add_podcast_next());
+            assert_eq!(app.add_podcast.step, 15);
         }
     }
 }

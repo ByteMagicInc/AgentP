@@ -6,9 +6,9 @@ use crossterm::event::KeyCode;
 use ratatui::widgets::ListState;
 
 use super::episode_filter::EpisodePrompt;
-use crate::podcast::{Config, DownloadEvent, EpisodeInfo, Podcast, SearchEntry};
+use crate::podcast::{AudioEffects, Config, DownloadEvent, EpisodeInfo, Podcast, SearchEntry};
 
-use super::add_podcast_wizard::AddPodcastState;
+use super::add_podcast_wizard::{AddPodcastState, WIZARD_STEPS, WizardStepKind};
 use super::commands::{COMMANDS, CommandPaletteState, palette_command_visible};
 
 /// Available screens in the application.
@@ -56,10 +56,15 @@ pub struct DownloadProgress {
     pub current_index: usize,
     pub total: usize,
     pub completed: Vec<String>,
-    /// Positions in `completed` of episodes converted to MP3.
-    pub converted: Vec<usize>,
+    /// Positions in `completed` of episodes `ffmpeg` re-encoded to MP3, with the
+    /// effects it applied.
+    pub converted: Vec<(usize, AudioEffects)>,
     /// Positions in `completed` of episodes whose tags were written.
     pub tagged: Vec<usize>,
+    /// Position in `completed` of the episode `ffmpeg` is re-encoding right now.
+    /// Set by `Reencoding` and cleared by whatever event comes next, since every
+    /// re-encode ends in a `Converted` or a `Warning`.
+    pub reencoding: Option<usize>,
     pub finished: bool,
     pub warnings: Vec<String>,
     pub errors: Vec<String>,
@@ -75,6 +80,7 @@ impl DownloadProgress {
             completed: Vec::new(),
             converted: Vec::new(),
             tagged: Vec::new(),
+            reencoding: None,
             finished: false,
             warnings: Vec::new(),
             errors: Vec::new(),
@@ -148,25 +154,50 @@ pub const CONFIG_MENU_ITEM_COUNT: usize = 11;
 /// or reordering a `Podcast` field means updating every site that matches on a
 /// field number, as well as `WIZARD_STEPS` and these constants:
 ///
-/// - `Podcast::field_text` and `Podcast::field_bool` in `podcast/data.rs`
+/// - `Podcast::field_text`, `Podcast::field_bool`, `Podcast::field_stepper`,
+///   `Podcast::step_field` and `Podcast::field_applies` in `podcast/data.rs`
 /// - `podcast_editor_enter_edit_mode`, `podcast_editor_commit_edit`,
 ///   `podcast_editor_toggle_bool` and `podcast_editor_restore_default`
 /// - `podcast_editor_reset_all_defaults`, which resets the template by name
-/// - `add_podcast_step_is_visible`, `add_podcast_commit_text`,
-///   `add_podcast_toggle_bool` and `add_podcast_adjust_usize`
-/// - `PODCAST_FIELD_CONVERT_TO_MP3`, read by `convert_to_mp3_warning` in `ui/widgets.rs`
-/// - the `wizard_has_fifteen_steps` test
+/// - `add_podcast_step_is_visible`, `add_podcast_commit_text` and
+///   `add_podcast_toggle_bool`
+/// - the field constants below, read by `ffmpeg_warning` in `ui/widgets.rs` and by
+///   the typed speed in `podcast_editor.rs`
+/// - the `wizard_has_nineteen_steps` test
 ///
 /// Their catch-all arms make a missed site fail silently, and
 /// `wizard_steps_match_field_index_constants` checks only `WIZARD_STEPS`
 /// against these constants, not the match arms.
-pub const PODCAST_FIELD_COUNT: usize = 15;
-/// Index of the first boolean field in the podcast editor.
+pub const PODCAST_FIELD_COUNT: usize = 19;
+/// Index of the first field after the identity text fields, where the template
+/// editor starts.
 pub const PODCAST_FIELD_BOOL_START: usize = 4;
-/// Index of the leading-zeros usize field in the podcast editor.
-pub const PODCAST_FIELD_USIZE: usize = 13;
 /// Index of the Convert To MP3 bool field in the podcast editor and wizard.
 pub const PODCAST_FIELD_CONVERT_TO_MP3: usize = 10;
+/// Index of the Leading Zeros Amount stepper.
+pub const PODCAST_FIELD_LEADING_ZEROS: usize = 13;
+/// Index of the Playback Speed stepper, which can also be typed in the editor.
+pub const PODCAST_FIELD_PLAYBACK_SPEED: usize = 14;
+/// Index of the Trim Silences bool field.
+pub const PODCAST_FIELD_TRIM_SILENCES: usize = 15;
+/// Index of the Level Volume bool field.
+pub const PODCAST_FIELD_LEVEL_VOLUME: usize = 16;
+/// Index of the Mark Speed bool field, shown only while the speed is not 1.0x.
+pub const PODCAST_FIELD_MARK_SPEED: usize = 17;
+
+/// Whether the field at `field` is a yes/no field, toggled with `Space`.
+pub fn is_bool_field(field: usize) -> bool {
+    WIZARD_STEPS
+        .get(field)
+        .is_some_and(|step| step.kind == WizardStepKind::Bool)
+}
+
+/// Whether the field at `field` is a stepper, changed with `+` and `-`.
+pub fn is_stepper_field(field: usize) -> bool {
+    WIZARD_STEPS
+        .get(field)
+        .is_some_and(|step| step.kind == WizardStepKind::Stepper)
+}
 
 /// UI state for the config menu screen.
 pub struct ConfigEditorState {
@@ -192,6 +223,9 @@ pub struct PodcastEditorState {
     pub list_state: ListState,
     pub edit_mode: ConfigEditMode,
     pub text_buffer: String,
+    /// Why the typed value was refused, shown under the field until the edit
+    /// is committed or cancelled.
+    pub edit_error: Option<String>,
     pub dirty: bool,
     pub show_confirm_discard: bool,
     pub quit_pending: bool,
@@ -308,6 +342,7 @@ impl App {
                 list_state: ped_list_state,
                 edit_mode: ConfigEditMode::Navigate,
                 text_buffer: String::new(),
+                edit_error: None,
                 dirty: false,
                 show_confirm_discard: false,
                 quit_pending: false,
@@ -518,6 +553,7 @@ impl App {
 
     /// Process a download progress event from the background task.
     pub fn handle_download_event(&mut self, event: DownloadEvent) {
+        self.download_progress.reencoding = None;
         match event {
             DownloadEvent::Started {
                 episode_name,
@@ -531,9 +567,16 @@ impl App {
             DownloadEvent::Completed { episode_name } => {
                 self.download_progress.completed.push(episode_name);
             }
-            DownloadEvent::Converted { episode_name } => {
+            DownloadEvent::Reencoding { episode_name } => {
+                self.download_progress.reencoding =
+                    self.download_progress.latest_completed(&episode_name);
+            }
+            DownloadEvent::Converted {
+                episode_name,
+                effects,
+            } => {
                 if let Some(row) = self.download_progress.latest_completed(&episode_name) {
-                    self.download_progress.converted.push(row);
+                    self.download_progress.converted.push((row, effects));
                 }
             }
             DownloadEvent::Tagged { episode_name } => {
@@ -820,6 +863,34 @@ mod tests {
     }
 
     #[test]
+    fn a_reencoding_row_is_marked_until_the_next_event() {
+        let mut app = test_app_one_podcast();
+        app.start_download();
+        app.handle_download_event(DownloadEvent::Completed {
+            episode_name: "Long Ep".into(),
+        });
+        app.handle_download_event(DownloadEvent::Reencoding {
+            episode_name: "Long Ep".into(),
+        });
+        assert_eq!(app.download_progress.reencoding, Some(0));
+        app.handle_download_event(DownloadEvent::Warning {
+            message: "Could not re-encode episode 1".into(),
+        });
+        assert_eq!(
+            app.download_progress.reencoding, None,
+            "a failed re-encode must not leave the row marked as running"
+        );
+        app.handle_download_event(DownloadEvent::Reencoding {
+            episode_name: "Long Ep".into(),
+        });
+        app.handle_download_event(DownloadEvent::Converted {
+            episode_name: "Long Ep".into(),
+            effects: AudioEffects::default(),
+        });
+        assert_eq!(app.download_progress.reencoding, None);
+    }
+
+    #[test]
     fn handle_download_event_finished() {
         let mut app = test_app();
         assert!(!app.download_progress.finished);
@@ -842,6 +913,7 @@ mod tests {
             },
             DownloadEvent::Converted {
                 episode_name: "Bonus".into(),
+                effects: AudioEffects::default(),
             },
         ] {
             app.handle_download_event(event);
@@ -849,7 +921,10 @@ mod tests {
 
         assert_eq!(app.download_progress.completed, vec!["Bonus", "Bonus"]);
         assert_eq!(app.download_progress.tagged, vec![0]);
-        assert_eq!(app.download_progress.converted, vec![1]);
+        assert_eq!(
+            app.download_progress.converted,
+            vec![(1, AudioEffects::default())]
+        );
     }
 
     #[test]

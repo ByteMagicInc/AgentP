@@ -8,6 +8,10 @@
   "overwrite_title": true,
   "overwrite_file_name": false,
   "convert_to_mp3": false,
+  "playback_speed": 1.0,
+  "trim_silences": false,
+  "level_volume": false,
+  "mark_speed": false,
   "append_number_to_title": true,
   "leading_zeros_amount": 3
 }

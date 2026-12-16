@@ -16,21 +16,41 @@ use crate::app::{App, hint_bar_toggle_key, hints};
 
 use super::theme::*;
 
-/// The inline warning shown beside Convert To MP3 while it is on and the last
-/// `ffmpeg` check found none; saving is never blocked.
-pub(super) fn convert_to_mp3_warning(
-    p: &crate::podcast::Podcast,
-    field: usize,
-) -> Option<Span<'static>> {
-    let missing = crate::podcast::ffmpeg::status() == crate::podcast::ffmpeg::FfmpegStatus::Missing;
-    if field == crate::app::PODCAST_FIELD_CONVERT_TO_MP3 && p.convert_to_mp3 && missing {
-        Some(Span::styled(
-            "  ffmpeg not found on PATH — episodes stay in their original format",
-            Style::default().fg(ORANGE),
-        ))
-    } else {
-        None
+/// The inline warning shown beside a setting that needs `ffmpeg` while it is in
+/// use (Convert To MP3, Trim Silences or Level Volume on, Playback Speed not 1.0x)
+/// and the last `ffmpeg` check found none; saving is never blocked.
+pub(super) fn ffmpeg_warning(p: &crate::podcast::Podcast, field: usize) -> Option<Span<'static>> {
+    if crate::podcast::ffmpeg::status() != crate::podcast::ffmpeg::FfmpegStatus::Missing {
+        return None;
     }
+    let message = match field {
+        crate::app::PODCAST_FIELD_CONVERT_TO_MP3 if p.convert_to_mp3 => {
+            "  ffmpeg not found on PATH — episodes stay in their original format"
+        }
+        crate::app::PODCAST_FIELD_PLAYBACK_SPEED if !p.playback_speed.is_normal() => {
+            "  ffmpeg not found on PATH — episodes stay at their original speed"
+        }
+        crate::app::PODCAST_FIELD_TRIM_SILENCES if p.trim_silences => {
+            "  ffmpeg not found on PATH — silences stay untrimmed"
+        }
+        crate::app::PODCAST_FIELD_LEVEL_VOLUME if p.level_volume => {
+            "  ffmpeg not found on PATH — volume stays as recorded"
+        }
+        _ => return None,
+    };
+    Some(Span::styled(message, Style::default().fg(ORANGE)))
+}
+
+/// How many lines to scroll a body `height` rows tall so the lines in `focus`, a
+/// selected row and its hint, are on screen, scrolling no further than needed.
+///
+/// When `focus` is taller than the body, its first line stays on screen.
+pub(super) fn scroll_to_show(focus: Range<usize>, height: u16) -> u16 {
+    let offset = focus
+        .end
+        .saturating_sub(usize::from(height))
+        .min(focus.start);
+    u16::try_from(offset).unwrap_or(u16::MAX)
 }
 
 /// Display width of every non-empty `format_date` result.
