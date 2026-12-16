@@ -6,6 +6,21 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **Playback Speed**, a per-podcast setting from 0.5x to 3.0x, 1.0x by default. Episodes are re-encoded to MP3 at that speed with ffmpeg, keeping the voice's pitch. The arrow keys step by 0.05x, and in the podcast editor `Enter` types an exact speed such as `1.37`. At 1.0x episodes are left untouched.
+- **Trim Silences**, off by default: pauses longer than about 0.6 seconds are shortened to about 0.6 seconds.
+- **Level Volume**, off by default: evens out loud and quiet stretches.
+- **Mark Speed**, off by default: adds the speed to the end of the file name and the title tag, such as `Episode (1.5x)`. It is shown only while the speed is not 1.0x.
+- All four are in the podcast editor, the add-podcast wizard and **New Podcast Defaults**, and on the CLI as `--playback-speed`, `--trim-silences`, `--level-volume` and `--mark-speed` (`--default-…` for `config set`). `podcast show` and `config show` print them. Every effect is applied in one ffmpeg pass, which takes about 30 seconds per hour of audio.
+- The download screen shows `re-encoding…` on an episode while ffmpeg works on it, and `agentp download` prints `Re-encoding: <episode>`.
+- The podcast editor and the add-podcast wizard scroll, so every field stays reachable in an 80x24 terminal.
+
+### Changed
+
+- When the speed or Trim Silences changes an episode's timing, its chapters and ID3 length (`TLEN`) are dropped, because they would no longer match the audio. Cover art is kept.
+- The warning for a missing ffmpeg names every setting in use that needs it. The original file is kept, and `agentp download` still exits 0.
+
 ## [0.4.0] - 2026-11-10
 
 ### Added
