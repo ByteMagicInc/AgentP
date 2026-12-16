@@ -6,6 +6,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-16
+
 ### Added
 
 - **Playback Speed**, a per-podcast setting from 0.5x to 3.0x, 1.0x by default. Episodes are re-encoded to MP3 at that speed with ffmpeg, keeping the voice's pitch. The arrow keys step by 0.05x, and in the podcast editor `Enter` types an exact speed such as `1.37`. At 1.0x episodes are left untouched.
