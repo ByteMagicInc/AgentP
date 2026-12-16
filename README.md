@@ -109,6 +109,12 @@ cmd /c 'agentp skill > "%USERPROFILE%\.claude\skills\agentp\SKILL.md"'
   <img src="docs/assets/add-from-feed.gif" alt="Prepopulate explaining that a non-feed URL returned a web page, then adding The Pragmatic Engineer from its RSS feed and prepopulating its name, album, and artist" width="1572">
 </p>
 
+### Speed up episodes and trim their silences
+
+<p align="center">
+  <img src="docs/assets/playback-speed.gif" alt="Editing Merge Conflict: stepping Playback Speed from 1.0x to 1.5x with the arrow keys, turning on Trim Silences, Level Volume and Mark Speed, then typing an exact speed of 1.35x" width="1572">
+</p>
+
 ### Find actions and update configuration
 
 <p align="center">
@@ -124,6 +130,10 @@ cmd /c 'agentp skill > "%USERPROFILE%\.claude\skills\agentp\SKILL.md"'
 | Command palette | Configuration |
 |---|---|
 | [![AgentP command palette filtered to folder actions](docs/assets/command-palette.png)](docs/assets/command-palette.png) | [![AgentP configuration screen](docs/assets/configuration.png)](docs/assets/configuration.png) |
+
+| Podcast editor |
+|---|
+| [![Merge Conflict's editor at 1.35x with Trim Silences, Level Volume and Mark Speed on](docs/assets/podcast-editor.png)](docs/assets/podcast-editor.png) |
 
 ## Keyboard reference
 

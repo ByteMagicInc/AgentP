@@ -279,6 +279,11 @@ impl PlaybackSpeed {
 
     /// Parses a typed speed such as `1.5`, `1.25` or `1.5x`, rejecting anything
     /// outside 0.5 to 3.0 or with more than two decimals.
+    ///
+    /// The text is read as plain decimal digits, never through `f64`, so forms a
+    /// float parser accepts, such as `1e0`, `inf` or `3.000000001`, are refused
+    /// rather than rounded. Trailing zeros past two decimals, as in `1.500`, are
+    /// harmless and allowed; one `x` may follow the number.
     pub fn parse(text: &str) -> Result<Self, String> {
         let invalid = || {
             format!(
@@ -286,17 +291,33 @@ impl PlaybackSpeed {
                 text.trim()
             )
         };
-        let number = text.trim().trim_end_matches(['x', 'X']);
-        let value: f64 = number.parse().map_err(|_| invalid())?;
-        let hundredths = value * 100.0;
-        if !hundredths.is_finite() || (hundredths - hundredths.round()).abs() > 1e-6 {
+        let trimmed = text.trim();
+        let number = trimmed
+            .strip_suffix(['x', 'X'])
+            .unwrap_or(trimmed)
+            .trim_end();
+        let (whole, fraction) = number.split_once('.').unwrap_or((number, ""));
+        let fraction = fraction.trim_end_matches('0');
+        let all_digits = |part: &str| part.bytes().all(|b| b.is_ascii_digit());
+        if (whole.is_empty() && fraction.is_empty())
+            || whole.len() > 3
+            || fraction.len() > 2
+            || !all_digits(whole)
+            || !all_digits(fraction)
+        {
             return Err(invalid());
         }
-        let hundredths = hundredths.round();
-        if hundredths < f64::from(Self::MIN.0) || hundredths > f64::from(Self::MAX.0) {
+        let whole: u16 = if whole.is_empty() {
+            0
+        } else {
+            whole.parse().map_err(|_| invalid())?
+        };
+        let fraction: u16 = format!("{:0<2}", fraction).parse().map_err(|_| invalid())?;
+        let hundredths = whole * 100 + fraction;
+        if !(Self::MIN.0..=Self::MAX.0).contains(&hundredths) {
             return Err(invalid());
         }
-        Ok(Self(hundredths as u16))
+        Ok(Self(hundredths))
     }
 
     /// The speed as a plain number, such as `1.5` or `1.25`, the form typing takes.
@@ -542,8 +563,28 @@ mod tests {
         assert_eq!(PlaybackSpeed::parse(" 1.37 ").unwrap().hundredths(), 137);
         assert_eq!(PlaybackSpeed::parse("3").unwrap(), PlaybackSpeed::MAX);
         assert_eq!(PlaybackSpeed::parse(".5").unwrap(), PlaybackSpeed::MIN);
+        assert_eq!(PlaybackSpeed::parse("1.500").unwrap().hundredths(), 150);
+        assert_eq!(PlaybackSpeed::parse("2.").unwrap().hundredths(), 200);
+        assert_eq!(PlaybackSpeed::parse("1.25 x").unwrap().hundredths(), 125);
 
-        for bad in ["0.49", "3.01", "1.255", "fast", "", "NaN", "inf"] {
+        for bad in [
+            "0.49",
+            "3.01",
+            "1.255",
+            "fast",
+            "",
+            "x",
+            ".",
+            "NaN",
+            "inf",
+            "1.5xxx",
+            "1e0",
+            "3.000000001",
+            "+1.5",
+            "-1",
+            "1,5",
+            "99999.5",
+        ] {
             assert!(
                 PlaybackSpeed::parse(bad).is_err(),
                 "{bad} should be rejected"

@@ -537,9 +537,21 @@ impl Reencode {
 
 /// Where a re-encode writes the MP3: `source` with an `.mp3` extension, and the
 /// Mark Speed suffix before it when there is one.
+///
+/// An unmarked source already named `.mp3` in any case keeps its exact path, so
+/// the MP3 replaces it in place. Lowercasing `episode.MP3` instead would name the
+/// same file on a case-insensitive disk under a path that compares unequal, and
+/// the cleanup in [`convert_to_mp3`] would then delete the new MP3 as the original.
 fn reencoded_path(source: &Path, speed_mark: Option<&str>) -> PathBuf {
     let Some(mark) = speed_mark else {
-        return source.with_extension("mp3");
+        let already_mp3 = source
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("mp3"));
+        return if already_mp3 {
+            source.to_path_buf()
+        } else {
+            source.with_extension("mp3")
+        };
     };
     let stem = source
         .file_stem()
@@ -1433,6 +1445,19 @@ mod tests {
             reencoded_path(&Path::new("Pod").join("ep1.mp3"), Some(" (2.0x)")),
             Path::new("Pod").join("ep1 (2.0x).mp3")
         );
+    }
+
+    #[test]
+    fn an_unmarked_reencode_of_an_mp3_keeps_the_exact_source_path() {
+        for name in ["episode.mp3", "episode.MP3", "episode.Mp3"] {
+            let source = Path::new("Pod").join(name);
+            assert_eq!(
+                reencoded_path(&source, None),
+                source,
+                "on a case-insensitive disk episode.mp3 is episode.MP3, so a target that \
+                 differs only in case would make the cleanup delete the new file"
+            );
+        }
     }
 
     #[test]

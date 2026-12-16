@@ -6,7 +6,7 @@ use crossterm::event::KeyCode;
 use ratatui::widgets::ListState;
 
 use super::episode_filter::EpisodePrompt;
-use crate::podcast::{AudioEffects, Config, DownloadEvent, EpisodeInfo, Podcast, SearchEntry};
+use crate::podcast::{Config, DownloadEvent, EpisodeInfo, Podcast, SearchEntry};
 
 use super::add_podcast_wizard::{AddPodcastState, WIZARD_STEPS, WizardStepKind};
 use super::commands::{COMMANDS, CommandPaletteState, palette_command_visible};
@@ -49,18 +49,24 @@ impl SortOrder {
     }
 }
 
+/// A completed episode row on the download progress screen, with the
+/// post-download steps that have finished for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompletedEpisode {
+    pub name: String,
+    /// Pre-formatted `AudioEffects::reencode_label()`, computed once when
+    /// `DownloadEvent::Converted` arrives.
+    pub reencoded: Option<String>,
+    pub tagged: bool,
+}
+
 /// Tracks progress of an in-flight download batch.
 #[derive(Debug, Clone)]
 pub struct DownloadProgress {
     pub current_episode: String,
     pub current_index: usize,
     pub total: usize,
-    pub completed: Vec<String>,
-    /// Positions in `completed` of episodes `ffmpeg` re-encoded to MP3, with the
-    /// effects it applied.
-    pub converted: Vec<(usize, AudioEffects)>,
-    /// Positions in `completed` of episodes whose tags were written.
-    pub tagged: Vec<usize>,
+    pub completed: Vec<CompletedEpisode>,
     /// Position in `completed` of the episode `ffmpeg` is re-encoding right now.
     /// Set by `Reencoding` and cleared by whatever event comes next, since every
     /// re-encode ends in a `Converted` or a `Warning`.
@@ -78,8 +84,6 @@ impl DownloadProgress {
             current_index: 0,
             total: 0,
             completed: Vec::new(),
-            converted: Vec::new(),
-            tagged: Vec::new(),
             reencoding: None,
             finished: false,
             warnings: Vec::new(),
@@ -89,11 +93,20 @@ impl DownloadProgress {
 
     /// The most recent `completed` row named `episode_name`.
     ///
-    /// Episodes are processed one at a time and each one's `Converted` and `Tagged`
-    /// follow its own `Completed`, so the latest match is that episode even when
-    /// several share a title.
+    /// Episodes are processed one at a time and each one's `Reencoding`,
+    /// `Converted` and `Tagged` follow its own `Completed`, so the latest match
+    /// is that episode even when several share a title.
     pub fn latest_completed(&self, episode_name: &str) -> Option<usize> {
-        self.completed.iter().rposition(|name| name == episode_name)
+        self.completed
+            .iter()
+            .rposition(|ep| ep.name == episode_name)
+    }
+
+    /// Name of the episode `ffmpeg` is re-encoding right now, if any.
+    pub fn reencoding_name(&self) -> Option<&str> {
+        self.reencoding
+            .and_then(|row| self.completed.get(row))
+            .map(|ep| ep.name.as_str())
     }
 
     /// True until the batch reports `Finished`.
@@ -565,7 +578,11 @@ impl App {
                 self.download_progress.total = total;
             }
             DownloadEvent::Completed { episode_name } => {
-                self.download_progress.completed.push(episode_name);
+                self.download_progress.completed.push(CompletedEpisode {
+                    name: episode_name,
+                    reencoded: None,
+                    tagged: false,
+                });
             }
             DownloadEvent::Reencoding { episode_name } => {
                 self.download_progress.reencoding =
@@ -576,12 +593,13 @@ impl App {
                 effects,
             } => {
                 if let Some(row) = self.download_progress.latest_completed(&episode_name) {
-                    self.download_progress.converted.push((row, effects));
+                    self.download_progress.completed[row].reencoded =
+                        Some(effects.reencode_label());
                 }
             }
             DownloadEvent::Tagged { episode_name } => {
                 if let Some(row) = self.download_progress.latest_completed(&episode_name) {
-                    self.download_progress.tagged.push(row);
+                    self.download_progress.completed[row].tagged = true;
                 }
             }
             DownloadEvent::Warning { message } => {
@@ -617,7 +635,7 @@ pub(crate) fn test_app_one_podcast() -> App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::podcast::{Config, Podcast};
+    use crate::podcast::{AudioEffects, Config, Podcast};
 
     fn test_app() -> App {
         let config = Config {
@@ -839,7 +857,14 @@ mod tests {
         app.handle_download_event(DownloadEvent::Completed {
             episode_name: "Done Ep".into(),
         });
-        assert_eq!(app.download_progress.completed, vec!["Done Ep"]);
+        assert_eq!(
+            app.download_progress.completed,
+            vec![CompletedEpisode {
+                name: "Done Ep".into(),
+                reencoded: None,
+                tagged: false,
+            }]
+        );
     }
 
     #[test]
@@ -873,6 +898,7 @@ mod tests {
             episode_name: "Long Ep".into(),
         });
         assert_eq!(app.download_progress.reencoding, Some(0));
+        assert_eq!(app.download_progress.reencoding_name(), Some("Long Ep"));
         app.handle_download_event(DownloadEvent::Warning {
             message: "Could not re-encode episode 1".into(),
         });
@@ -880,6 +906,7 @@ mod tests {
             app.download_progress.reencoding, None,
             "a failed re-encode must not leave the row marked as running"
         );
+        assert_eq!(app.download_progress.reencoding_name(), None);
         app.handle_download_event(DownloadEvent::Reencoding {
             episode_name: "Long Ep".into(),
         });
@@ -888,6 +915,10 @@ mod tests {
             effects: AudioEffects::default(),
         });
         assert_eq!(app.download_progress.reencoding, None);
+        assert_eq!(
+            app.download_progress.completed[0].reencoded,
+            Some(AudioEffects::default().reencode_label())
+        );
     }
 
     #[test]
@@ -919,11 +950,20 @@ mod tests {
             app.handle_download_event(event);
         }
 
-        assert_eq!(app.download_progress.completed, vec!["Bonus", "Bonus"]);
-        assert_eq!(app.download_progress.tagged, vec![0]);
         assert_eq!(
-            app.download_progress.converted,
-            vec![(1, AudioEffects::default())]
+            app.download_progress.completed,
+            vec![
+                CompletedEpisode {
+                    name: "Bonus".into(),
+                    reencoded: None,
+                    tagged: true,
+                },
+                CompletedEpisode {
+                    name: "Bonus".into(),
+                    reencoded: Some(AudioEffects::default().reencode_label()),
+                    tagged: false,
+                },
+            ]
         );
     }
 
