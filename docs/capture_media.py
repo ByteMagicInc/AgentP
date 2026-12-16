@@ -539,6 +539,9 @@ def speed():
         t.send(b"\r")
         t.capture(2600, "podcast-editor.png", ("< 1.35x >", "Mark Speed"))
         t.gif("playback-speed.gif")
+        t.send(b"\x1b")
+        t.send(b"d")
+        t.wait_for(lambda: "Podcasts" in t.text())
 
 
 if __name__ == "__main__":
