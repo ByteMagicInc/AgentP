@@ -183,15 +183,8 @@ pub async fn download_selected_episodes(
         let mut container = container;
         let mut episode_add = episode_add;
         if podcast.uses_ffmpeg() && container == AudioContainer::Unknown {
-            let mut skipped = skipped_ffmpeg_work(podcast);
-            skipped.push("tagging".to_string());
             let _ = tx.send(DownloadEvent::Warning {
-                message: format!(
-                    "Episode {} is not a recognised audio format — saved as downloaded, \
-                        without {}",
-                    feed_index,
-                    join_alternatives(&skipped)
-                ),
+                message: unrecognised_format_message(podcast, *feed_index),
             });
             continue;
         }
@@ -591,6 +584,21 @@ fn ffmpeg_settings_in_use(podcast: &Podcast) -> Vec<(String, &'static str)> {
     .filter(|(in_use, ..)| *in_use)
     .map(|(_, work, turn_off)| (work, turn_off))
     .collect()
+}
+
+/// The warning for an episode that needs `ffmpeg` but is not a format AgentP
+/// recognises, naming the work it was saved without; tagging is named only when
+/// the podcast asks for it.
+fn unrecognised_format_message(podcast: &Podcast, feed_index: usize) -> String {
+    let mut skipped = skipped_ffmpeg_work(podcast);
+    if podcast.overwrite_tags || podcast.remove_images {
+        skipped.push("tagging".to_string());
+    }
+    format!(
+        "Episode {} is not a recognised audio format — saved as downloaded, without {}",
+        feed_index,
+        join_alternatives(&skipped)
+    )
 }
 
 /// The steps `ffmpeg` would have taken on an episode, each worded to follow "without".
@@ -1456,6 +1464,32 @@ mod tests {
         assert_eq!(
             reencoded_path(&Path::new("Pod").join("ep1.mp3"), Some(" (2.0x)")),
             Path::new("Pod").join("ep1 (2.0x).mp3")
+        );
+    }
+
+    #[test]
+    fn an_unrecognised_format_names_tagging_only_when_the_podcast_tags() {
+        let untagged = Podcast {
+            trim_silences: true,
+            overwrite_tags: false,
+            remove_images: false,
+            ..Podcast::default()
+        };
+        assert_eq!(
+            unrecognised_format_message(&untagged, 7),
+            "Episode 7 is not a recognised audio format — saved as downloaded, \
+             without trimming silences"
+        );
+
+        let tagged = Podcast {
+            overwrite_tags: true,
+            ..untagged
+        };
+        assert!(
+            unrecognised_format_message(&tagged, 7)
+                .ends_with("without trimming silences or tagging"),
+            "{}",
+            unrecognised_format_message(&tagged, 7)
         );
     }
 

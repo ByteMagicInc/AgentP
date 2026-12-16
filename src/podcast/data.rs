@@ -328,17 +328,17 @@ impl PlaybackSpeed {
         {
             return Err(invalid());
         }
-        let whole: u16 = if whole.is_empty() {
+        let whole: u32 = if whole.is_empty() {
             0
         } else {
             whole.parse().map_err(|_| invalid())?
         };
-        let fraction: u16 = format!("{:0<2}", fraction).parse().map_err(|_| invalid())?;
+        let fraction: u32 = format!("{:0<2}", fraction).parse().map_err(|_| invalid())?;
         let hundredths = whole * 100 + fraction;
-        if !(Self::MIN.0..=Self::MAX.0).contains(&hundredths) {
+        if !(u32::from(Self::MIN.0)..=u32::from(Self::MAX.0)).contains(&hundredths) {
             return Err(invalid());
         }
-        Ok(Self(hundredths))
+        u16::try_from(hundredths).map(Self).map_err(|_| invalid())
     }
 
     /// The speed as a plain number, such as `1.5` or `1.25`, the form typing takes.
@@ -605,6 +605,8 @@ mod tests {
             "-1",
             "1,5",
             "99999.5",
+            "656",
+            "999.99",
         ] {
             assert!(
                 PlaybackSpeed::parse(bad).is_err(),

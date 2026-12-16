@@ -16,29 +16,61 @@ use crate::app::{App, hint_bar_toggle_key, hints};
 
 use super::theme::*;
 
-/// The inline warning shown beside a setting that needs `ffmpeg` while it is in
-/// use (Convert To MP3, Trim Silences or Level Volume on, Playback Speed not 1.0x)
-/// and the last `ffmpeg` check found none; saving is never blocked.
-pub(super) fn ffmpeg_warning(p: &crate::podcast::Podcast, field: usize) -> Option<Span<'static>> {
+/// Indent of the lines the editor and wizard show under a field: its hint, a
+/// refused value's reason and the missing-`ffmpeg` warning.
+pub(super) const FIELD_NOTE_INDENT: usize = 7;
+
+/// The warning shown under a setting that needs `ffmpeg` while it is in use
+/// (Convert To MP3, Trim Silences or Level Volume on, Playback Speed not 1.0x)
+/// and the last `ffmpeg` check found none, wrapped to `body_width`; saving is
+/// never blocked. Wrapped under the field rather than beside its value, so a
+/// narrow terminal still shows what happens without `ffmpeg`.
+pub(super) fn ffmpeg_warning_lines(
+    p: &crate::podcast::Podcast,
+    field: usize,
+    body_width: u16,
+) -> Vec<Line<'static>> {
     if crate::podcast::ffmpeg::status() != crate::podcast::ffmpeg::FfmpegStatus::Missing {
-        return None;
+        return Vec::new();
     }
+    ffmpeg_warning_text(p, field)
+        .map(|message| field_note_lines(message, body_width, Style::default().fg(ORANGE)))
+        .unwrap_or_default()
+}
+
+/// What goes wrong at `field` without `ffmpeg`, when that setting is in use.
+fn ffmpeg_warning_text(p: &crate::podcast::Podcast, field: usize) -> Option<&'static str> {
     let message = match field {
         crate::app::PODCAST_FIELD_CONVERT_TO_MP3 if p.convert_to_mp3 => {
-            "  ffmpeg not found on PATH — episodes stay in their original format"
+            "ffmpeg not found on PATH — episodes stay in their original format"
         }
         crate::app::PODCAST_FIELD_PLAYBACK_SPEED if !p.playback_speed.is_normal() => {
-            "  ffmpeg not found on PATH — episodes stay at their original speed"
+            "ffmpeg not found on PATH — episodes stay at their original speed"
         }
         crate::app::PODCAST_FIELD_TRIM_SILENCES if p.trim_silences => {
-            "  ffmpeg not found on PATH — silences stay untrimmed"
+            "ffmpeg not found on PATH — silences stay untrimmed"
         }
         crate::app::PODCAST_FIELD_LEVEL_VOLUME if p.level_volume => {
-            "  ffmpeg not found on PATH — volume stays as recorded"
+            "ffmpeg not found on PATH — volume stays as recorded"
         }
         _ => return None,
     };
-    Some(Span::styled(message, Style::default().fg(ORANGE)))
+    Some(message)
+}
+
+/// `text` word-wrapped into lines indented by [`FIELD_NOTE_INDENT`] that fit in
+/// `body_width` columns.
+pub(super) fn field_note_lines(text: &str, body_width: u16, style: Style) -> Vec<Line<'static>> {
+    let avail = usize::from(body_width).saturating_sub(FIELD_NOTE_INDENT);
+    wrap_words(text, avail)
+        .into_iter()
+        .map(|chunk| {
+            Line::from(vec![
+                Span::raw(" ".repeat(FIELD_NOTE_INDENT)),
+                Span::styled(chunk, style),
+            ])
+        })
+        .collect()
 }
 
 /// How many lines to scroll a body `height` rows tall so the lines in `focus`, a
@@ -375,6 +407,49 @@ mod tests {
     };
 
     use super::*;
+
+    fn line_text(line: &Line) -> String {
+        line.spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect()
+    }
+
+    #[test]
+    fn an_ffmpeg_warning_names_only_a_setting_in_use() {
+        let mut p = crate::podcast::Podcast::default();
+        let speed = crate::app::PODCAST_FIELD_PLAYBACK_SPEED;
+        assert_eq!(ffmpeg_warning_text(&p, speed), None);
+
+        p.playback_speed = crate::podcast::PlaybackSpeed::parse("1.5").unwrap();
+        assert_eq!(
+            ffmpeg_warning_text(&p, speed),
+            Some("ffmpeg not found on PATH — episodes stay at their original speed")
+        );
+        assert_eq!(
+            ffmpeg_warning_text(&p, crate::app::PODCAST_FIELD_TRIM_SILENCES),
+            None
+        );
+    }
+
+    #[test]
+    fn a_field_note_wraps_within_the_body_so_its_end_is_never_clipped() {
+        let message = "ffmpeg not found on PATH — episodes stay at their original speed";
+        let lines = field_note_lines(message, 40, Style::default());
+
+        assert!(lines.len() > 1, "a 40-column body must wrap the warning");
+        for line in &lines {
+            let text = line_text(line);
+            assert!(text.starts_with(&" ".repeat(FIELD_NOTE_INDENT)));
+            assert!(text.width() <= 40, "{text:?} is wider than the body");
+        }
+        let joined = lines
+            .iter()
+            .map(|line| line_text(line).trim().to_string())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(joined, message);
+    }
 
     fn test_list(visible: Range<usize>) -> List<'static> {
         let items = visible.map(|index| {

@@ -164,7 +164,6 @@ fn podcast_field_lines<'a>(
                     Style::default().fg(color)
                 };
                 spans.push(Span::styled(txt.to_string(), style));
-                spans.extend(ffmpeg_warning(p, si));
             }
             WizardStepKind::Stepper => {
                 if in_edit && is_selected {
@@ -183,30 +182,25 @@ fn podcast_field_lines<'a>(
                         Style::default().fg(TEXT_DIM),
                     ));
                 }
-                spans.extend(ffmpeg_warning(p, si));
             }
         }
 
         lines.push(Line::from(spans));
+        lines.extend(ffmpeg_warning_lines(p, si, body_width));
 
         if is_selected {
-            let indent = 7usize;
-            let avail = (body_width as usize).saturating_sub(indent);
-            for chunk in edit_error
-                .map(|error| wrap_words(error, avail))
-                .unwrap_or_default()
-            {
-                lines.push(Line::from(vec![
-                    Span::raw(" ".repeat(indent)),
-                    Span::styled(chunk, Style::default().fg(ERROR_FG).bold()),
-                ]));
+            if let Some(error) = edit_error {
+                lines.extend(field_note_lines(
+                    error,
+                    body_width,
+                    Style::default().fg(ERROR_FG).bold(),
+                ));
             }
-            for chunk in wrap_words(ws.hint, avail) {
-                lines.push(Line::from(vec![
-                    Span::raw(" ".repeat(indent)),
-                    Span::styled(chunk, Style::default().fg(GAUGE_FG).italic()),
-                ]));
-            }
+            lines.extend(field_note_lines(
+                ws.hint,
+                body_width,
+                Style::default().fg(GAUGE_FG).italic(),
+            ));
             focus = row_start..lines.len();
         }
     }

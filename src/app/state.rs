@@ -174,7 +174,7 @@ pub const CONFIG_MENU_ITEM_COUNT: usize = 11;
 ///   `podcast_editor_restore_default`
 /// - `podcast_editor_reset_all_defaults`, which resets the template by name
 /// - `add_podcast_step_is_visible` and `add_podcast_commit_text`
-/// - the field constants below, read by `ffmpeg_warning` in `ui/widgets.rs` and by
+/// - the field constants below, read by `ffmpeg_warning_text` in `ui/widgets.rs` and by
 ///   the typed speed in `podcast_editor.rs`
 /// - the `wizard_has_nineteen_steps` test
 ///

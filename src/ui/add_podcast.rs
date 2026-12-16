@@ -105,14 +105,12 @@ pub(super) fn draw_add_podcast(frame: &mut Frame, app: &mut App) {
                         txt.to_string(),
                         Style::default().fg(color).bold(),
                     ));
-                    spans.extend(ffmpeg_warning(p, si));
                 }
                 WizardStepKind::Stepper => {
                     spans.push(Span::styled(
                         format!("< {} >", p.field_stepper(si)),
                         Style::default().fg(HIGHLIGHT).bold(),
                     ));
-                    spans.extend(ffmpeg_warning(p, si));
                 }
             }
         } else if is_done {
@@ -130,14 +128,12 @@ pub(super) fn draw_add_podcast(frame: &mut Frame, app: &mut App) {
                         ("no", TEXT_DIM)
                     };
                     spans.push(Span::styled(txt.to_string(), Style::default().fg(color)));
-                    spans.extend(ffmpeg_warning(p, si));
                 }
                 WizardStepKind::Stepper => {
                     spans.push(Span::styled(
                         p.field_stepper(si),
                         Style::default().fg(ACCENT_DIM),
                     ));
-                    spans.extend(ffmpeg_warning(p, si));
                 }
             }
         } else if is_upcoming {
@@ -166,6 +162,9 @@ pub(super) fn draw_add_podcast(frame: &mut Frame, app: &mut App) {
         }
 
         lines.push(Line::from(spans));
+        if !is_upcoming {
+            lines.extend(ffmpeg_warning_lines(p, si, body_area.width));
+        }
 
         if is_current {
             let hint_prefix = if ws.required {
@@ -173,7 +172,7 @@ pub(super) fn draw_add_podcast(frame: &mut Frame, app: &mut App) {
             } else {
                 "optional — "
             };
-            let indent = 7usize;
+            let indent = FIELD_NOTE_INDENT;
             let avail = (body_area.width as usize).saturating_sub(indent);
             let chunks_text = wrap_words(ws.hint, avail.saturating_sub(hint_prefix.len()));
             let mut first = true;
