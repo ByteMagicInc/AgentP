@@ -66,10 +66,10 @@ fn insert_pasted(app: &mut App, context: KeyContext, text: &str) {
 
 fn spawn_latest_fetches(app: &App) -> LatestRx {
     let (tx, rx) = mpsc::unbounded_channel();
-    for i in 0..app.config.podcasts.len() {
+    for podcast in &app.config.podcasts {
         let tx = tx.clone();
-        let feed_url = app.config.podcasts[i].feed_url.clone();
-        let name = app.config.podcasts[i].name.clone();
+        let feed_url = podcast.feed_url.clone();
+        let name = podcast.name.clone();
         if feed_url.is_empty() || name.is_empty() {
             continue;
         }
