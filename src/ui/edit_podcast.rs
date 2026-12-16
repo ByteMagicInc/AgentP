@@ -1,5 +1,7 @@
 //! Renders the podcast editor and podcast selection screens.
 
+use std::ops::Range;
+
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Margin},
@@ -93,16 +95,21 @@ pub(super) fn draw_edit_podcast_select(frame: &mut Frame, app: &mut App) {
     frame.render_widget(status, chunks[2]);
 }
 
+/// One line per field the editor shows, skipping those that do not apply to the
+/// podcast's other settings, with the selected field's hint and any refused typed
+/// value's reason under it. Also returns the selected field's lines, for scrolling.
 fn podcast_field_lines<'a>(
     p: &Podcast,
     selected_fi: usize,
     in_edit: bool,
     text_buf: &str,
+    edit_error: Option<&str>,
     first_field: usize,
     body_width: u16,
-) -> Vec<Line<'a>> {
+) -> (Vec<Line<'a>>, Range<usize>) {
     let field_count = WIZARD_STEPS.len();
     let mut lines: Vec<Line> = Vec::new();
+    let mut focus = 0..0;
 
     for (si, ws) in WIZARD_STEPS
         .iter()
@@ -110,7 +117,11 @@ fn podcast_field_lines<'a>(
         .take(field_count)
         .skip(first_field)
     {
+        if !p.field_applies(si) {
+            continue;
+        }
         let is_selected = si == selected_fi;
+        let row_start = lines.len();
 
         let marker = if is_selected {
             Span::styled("  ▸ ", Style::default().fg(ACCENT).bold())
@@ -153,17 +164,21 @@ fn podcast_field_lines<'a>(
                     Style::default().fg(color)
                 };
                 spans.push(Span::styled(txt.to_string(), style));
-                spans.extend(convert_to_mp3_warning(p, si));
             }
-            WizardStepKind::Usize => {
-                if is_selected {
+            WizardStepKind::Stepper => {
+                if in_edit && is_selected {
                     spans.push(Span::styled(
-                        format!("< {} >", p.leading_zeros_amount),
+                        format!("{}_x", text_buf),
+                        Style::default().fg(HIGHLIGHT),
+                    ));
+                } else if is_selected {
+                    spans.push(Span::styled(
+                        format!("< {} >", p.field_stepper(si)),
                         Style::default().fg(HIGHLIGHT).bold(),
                     ));
                 } else {
                     spans.push(Span::styled(
-                        p.leading_zeros_amount.to_string(),
+                        p.field_stepper(si),
                         Style::default().fg(TEXT_DIM),
                     ));
                 }
@@ -171,19 +186,25 @@ fn podcast_field_lines<'a>(
         }
 
         lines.push(Line::from(spans));
+        lines.extend(ffmpeg_warning_lines(p, si, body_width));
 
         if is_selected {
-            let indent = 7usize;
-            let avail = (body_width as usize).saturating_sub(indent + 2);
-            for chunk in wrap_words(ws.hint, avail) {
-                lines.push(Line::from(vec![
-                    Span::raw(" ".repeat(indent)),
-                    Span::styled(chunk, Style::default().fg(GAUGE_FG).italic()),
-                ]));
+            if let Some(error) = edit_error {
+                lines.extend(field_note_lines(
+                    error,
+                    body_width,
+                    Style::default().fg(ERROR_FG).bold(),
+                ));
             }
+            lines.extend(field_note_lines(
+                ws.hint,
+                body_width,
+                Style::default().fg(GAUGE_FG).italic(),
+            ));
+            focus = row_start..lines.len();
         }
     }
-    lines
+    (lines, focus)
 }
 
 pub(super) fn draw_podcast_editor(frame: &mut Frame, app: &mut App) {
@@ -229,16 +250,21 @@ pub(super) fn draw_podcast_editor(frame: &mut Frame, app: &mut App) {
     let selected_fi = app.podcast_editor.list_state.selected().unwrap_or(0);
 
     let first_field = app.podcast_editor_first_field();
-    let lines = podcast_field_lines(
+    let body_block = styled_block("Fields");
+    let body_area = body_block.inner(chunks[1]);
+    let (lines, focus) = podcast_field_lines(
         &app.podcast_editor.working_copy,
         selected_fi,
         in_edit,
         &app.podcast_editor.text_buffer,
+        app.podcast_editor.edit_error.as_deref(),
         first_field,
-        chunks[1].width,
+        body_area.width,
     );
 
-    let body = Paragraph::new(lines).block(styled_block("Fields"));
+    let body = Paragraph::new(lines)
+        .scroll((scroll_to_show(focus, body_area.height), 0))
+        .block(body_block);
     frame.render_widget(body, chunks[1]);
 
     if app.podcast_editor.show_confirm_discard {
@@ -259,4 +285,89 @@ pub(super) fn draw_podcast_editor(frame: &mut Frame, app: &mut App) {
 
     let status = Paragraph::new(hint_lines).block(status_bar_block());
     frame.render_widget(status, chunks[2]);
+}
+
+#[cfg(test)]
+mod tests {
+    use ratatui::{Terminal, backend::TestBackend};
+
+    use super::super::drawn_rows;
+    use super::*;
+    use crate::app::{PODCAST_FIELD_PLAYBACK_SPEED, test_app_one_podcast};
+    use crate::podcast::PlaybackSpeed;
+
+    #[test]
+    fn playback_speed_row_shows_the_stepped_speed() {
+        let mut app = test_app_one_podcast();
+        app.enter_podcast_editor_existing(0);
+        app.podcast_editor
+            .list_state
+            .select(Some(PODCAST_FIELD_PLAYBACK_SPEED));
+        app.podcast_editor_step_field(1);
+
+        let rows = drawn_rows(100, 40, |frame| draw_podcast_editor(frame, &mut app));
+        let speed_row = rows
+            .iter()
+            .find(|row| row.contains("Playback Speed"))
+            .expect("the editor lists Playback Speed");
+
+        assert!(speed_row.contains("< 1.05x >"), "{speed_row}");
+        assert!(app.podcast_editor.dirty);
+    }
+
+    #[test]
+    fn every_field_scrolls_into_view_on_a_small_terminal() {
+        for (field, ws) in WIZARD_STEPS.iter().enumerate() {
+            let mut app = test_app_one_podcast();
+            app.enter_podcast_editor_existing(0);
+            app.config.podcasts[0].playback_speed = PlaybackSpeed::MAX;
+            app.podcast_editor.working_copy.playback_speed = PlaybackSpeed::MAX;
+            app.podcast_editor.list_state.select(Some(field));
+            let rows = drawn_rows(80, 24, |frame| draw_podcast_editor(frame, &mut app));
+            let selected = format!("▸ {}", ws.label);
+            let row = rows
+                .iter()
+                .position(|row| row.contains(&selected))
+                .unwrap_or_else(|| panic!("{selected} is off screen"));
+            assert!(
+                rows[row + 1].contains(&ws.hint[..12]),
+                "{selected}'s hint is off screen"
+            );
+        }
+    }
+
+    #[test]
+    fn field_hints_wrap_inside_the_panel_without_losing_text() {
+        for width in [60, 80, 100, 110, 140] {
+            let mut terminal = Terminal::new(TestBackend::new(width, 40)).expect("test backend");
+            let mut app = test_app_one_podcast();
+            app.enter_podcast_editor_existing(0);
+            app.podcast_editor
+                .list_state
+                .select(Some(PODCAST_FIELD_PLAYBACK_SPEED));
+            terminal
+                .draw(|frame| draw_podcast_editor(frame, &mut app))
+                .expect("draw");
+            let buffer = terminal.backend().buffer();
+            let text: String = (0..buffer.area.height)
+                .map(|y| {
+                    (1..buffer.area.width - 2)
+                        .map(|x| buffer[(x, y)].symbol())
+                        .collect::<String>()
+                        .trim()
+                        .to_string()
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            let hint = WIZARD_STEPS[PODCAST_FIELD_PLAYBACK_SPEED].hint;
+
+            assert!(
+                text.split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .contains(&hint.split_whitespace().collect::<Vec<_>>().join(" ")),
+                "the hint is cut at width {width}"
+            );
+        }
+    }
 }

@@ -1,4 +1,4 @@
-//! Episode downloading with optional MP3 conversion and tagging.
+//! Episode downloading with optional MP3 conversion, audio effects and tagging.
 
 use std::fs;
 use std::fs::File;
@@ -13,10 +13,10 @@ use reqwest::Url;
 use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc;
 
-use super::data::{DownloadEvent, Podcast};
+use super::data::{AudioEffects, DownloadEvent, Podcast};
 
-/// Download selected episodes by feed index, writing files, optionally converting non-MP3
-/// audio to MP3 with `ffmpeg`, and optionally applying tags.
+/// Download selected episodes by feed index, writing files, optionally re-encoding them
+/// with `ffmpeg` to MP3 or with audio effects, and optionally applying tags.
 pub async fn download_selected_episodes(
     main_path: &str,
     podcast: &Podcast,
@@ -182,22 +182,20 @@ pub async fn download_selected_episodes(
 
         let mut container = container;
         let mut episode_add = episode_add;
-        if podcast.convert_to_mp3 && container == AudioContainer::Unknown {
+        if podcast.uses_ffmpeg() && container == AudioContainer::Unknown {
             let _ = tx.send(DownloadEvent::Warning {
-                message: format!(
-                    "Episode {} is not a recognised audio format — saved as downloaded, \
-                        without converting to MP3 or tagging",
-                    feed_index
-                ),
+                message: unrecognised_format_message(podcast, *feed_index),
             });
             continue;
         }
-        if podcast.convert_to_mp3
-            && !ffmpeg_missing
-            && let Some(input_format) = container.ffmpeg_input_format()
-        {
-            let target = episode_add.with_extension("mp3");
-            match convert_to_mp3(&episode_add, &target, input_format).await {
+        let mut speed_mark = None;
+        if !ffmpeg_missing && let Some(reencode) = Reencode::plan(podcast, container) {
+            let mark = reencode.speed_mark().filter(|_| podcast.mark_speed);
+            let target = reencoded_path(&episode_add, mark.as_deref());
+            let _ = tx.send(DownloadEvent::Reencoding {
+                episode_name: episode_title.clone(),
+            });
+            match convert_to_mp3(&episode_add, &target, reencode).await {
                 Conversion::Converted { leftover } => {
                     if let Some(reason) = leftover {
                         let _ = tx.send(DownloadEvent::Warning {
@@ -211,23 +209,24 @@ pub async fn download_selected_episodes(
                     }
                     episode_add = target;
                     container = AudioContainer::Mp3;
+                    speed_mark = mark;
                     let _ = tx.send(DownloadEvent::Converted {
                         episode_name: episode_title.clone(),
+                        effects: reencode.effects,
                     });
                 }
                 Conversion::FfmpegMissing => {
                     ffmpeg_missing = true;
                     let _ = tx.send(DownloadEvent::Warning {
-                        message: "ffmpeg was not found on PATH, so episodes are kept in their \
-                            original format — install ffmpeg or turn off Convert To MP3"
-                            .to_string(),
+                        message: ffmpeg_missing_message(podcast),
                     });
                 }
                 Conversion::Failed(reason) => {
                     let _ = tx.send(DownloadEvent::Warning {
                         message: format!(
-                            "Could not convert episode {} to MP3 — kept the original file: {}",
-                            feed_index, reason
+                            "Could not {} — kept the original file: {}",
+                            reencode.describe(*feed_index),
+                            reason
                         ),
                     });
                 }
@@ -238,7 +237,7 @@ pub async fn download_selected_episodes(
             continue;
         }
 
-        let title = tag_title(podcast, *feed_index, &episode_title);
+        let title = tag_title(podcast, *feed_index, &episode_title, speed_mark.as_deref());
         let tagged = match container {
             AudioContainer::Mp3 => write_id3_tags(&episode_add, podcast, &title),
             AudioContainer::Mpeg4 => write_mp4_tags(&episode_add, podcast, &title),
@@ -399,15 +398,16 @@ impl AudioContainer {
 
     /// The `ffmpeg` demuxer for this container, passed with `-f` so `ffmpeg` never
     /// probes an untrusted file into a playlist or concat demuxer. `None` means the
-    /// file is not converted: it is already MP3, or it was not positively identified.
+    /// file was not positively identified, so `ffmpeg` never runs on it.
     fn ffmpeg_input_format(self) -> Option<&'static str> {
         match self {
+            Self::Mp3 => Some("mp3"),
             Self::Mpeg4 => Some("mov"),
             Self::Adts => Some("aac"),
             Self::Ogg => Some("ogg"),
             Self::Flac => Some("flac"),
             Self::Wav => Some("wav"),
-            Self::Mp3 | Self::Unknown => None,
+            Self::Unknown => None,
         }
     }
 
@@ -428,6 +428,213 @@ impl AudioContainer {
     }
 }
 
+/// What `ffmpeg` does to one episode: decode it with a forced demuxer and encode MP3,
+/// applying the podcast's audio effects.
+///
+/// Any effect always produces MP3, whatever the source and Convert To MP3 say, so
+/// one `ffmpeg` pass both applies the effects and converts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Reencode {
+    input_format: &'static str,
+    effects: AudioEffects,
+}
+
+/// The `silenceremove` settings Trim Silences uses: a pause quieter than -45 dB that
+/// lasts longer than about 0.6 s is shortened to about 0.6 s (`stop_duration` plus
+/// `stop_silence`, as measured on this filter), and shorter pauses, the rhythm of
+/// normal speech, are left alone.
+const TRIM_SILENCES_FILTER: &str =
+    "silenceremove=stop_periods=-1:stop_threshold=-45dB:stop_duration=0.4:stop_silence=0.2";
+
+/// The filter Level Volume uses: `dynaudnorm` raises quiet stretches and lowers
+/// loud ones as the episode goes, without changing its sample rate.
+const LEVEL_VOLUME_FILTER: &str = "dynaudnorm";
+
+impl Reencode {
+    /// `None` when the episode stays as downloaded: nothing asks for `ffmpeg`, the
+    /// only request is converting a file that is already MP3, or the container was
+    /// not positively identified.
+    fn plan(podcast: &Podcast, container: AudioContainer) -> Option<Self> {
+        let effects = podcast.audio_effects();
+        let converts = podcast.convert_to_mp3 && container != AudioContainer::Mp3;
+        if !converts && effects.is_none() {
+            return None;
+        }
+        Some(Self {
+            input_format: container.ffmpeg_input_format()?,
+            effects,
+        })
+    }
+
+    /// What the run does to episode `feed_index`, worded to follow "Could not".
+    fn describe(self, feed_index: usize) -> String {
+        if self.effects.is_none() {
+            format!("convert episode {} to MP3", feed_index)
+        } else {
+            format!(
+                "re-encode episode {} {}",
+                feed_index,
+                self.effects.details()
+            )
+        }
+    }
+
+    /// The suffix Mark Speed adds to the title and file name, such as ` (1.5x)`, or
+    /// `None` at normal speed.
+    fn speed_mark(self) -> Option<String> {
+        let speed = self.effects.speed;
+        (!speed.is_normal()).then(|| format!(" ({})", speed))
+    }
+
+    /// The `-filter:a` value, or `None` when there is no effect to apply.
+    ///
+    /// Silences are trimmed first, while the pauses are still at their quietest,
+    /// then the volume is levelled, then the tempo changes. Each `atempo` stays at
+    /// or below 2.0: above that one instance skips samples instead of blending them,
+    /// so faster speeds chain a 2.0 with the remainder. The 0.5 floor of
+    /// `PlaybackSpeed` is the lowest tempo one `atempo` accepts.
+    fn audio_filter(self) -> Option<String> {
+        let mut filters = Vec::new();
+        if self.effects.trim_silences {
+            filters.push(TRIM_SILENCES_FILTER.to_string());
+        }
+        if self.effects.level_volume {
+            filters.push(LEVEL_VOLUME_FILTER.to_string());
+        }
+        let hundredths = self.effects.speed.hundredths();
+        match hundredths {
+            100 => {}
+            0..=200 => filters.push(format!("atempo={}", f64::from(hundredths) / 100.0)),
+            _ => filters.push(format!("atempo=2,atempo={}", f64::from(hundredths) / 200.0)),
+        }
+        (!filters.is_empty()).then(|| filters.join(","))
+    }
+
+    /// The audio filter and its companion options, empty when there is no effect.
+    ///
+    /// Chapters and the ID3 `TLEN` length are dropped when the timing changes,
+    /// by speed or trimmed silences: `-map_metadata` would copy them unchanged, so
+    /// chapters would point at the wrong audio and players that trust `TLEN` would
+    /// show the old length. Levelling alone keeps the timing, so it keeps both.
+    fn filter_args(self) -> Vec<String> {
+        let Some(filter) = self.audio_filter() else {
+            return Vec::new();
+        };
+        let mut args = vec!["-filter:a".to_string(), filter];
+        if !self.effects.speed.is_normal() || self.effects.trim_silences {
+            args.extend(["-map_chapters", "-1", "-metadata", "TLEN="].map(String::from));
+        }
+        args
+    }
+}
+
+/// Where a re-encode writes the MP3: `source` with an `.mp3` extension, and the
+/// Mark Speed suffix before it when there is one.
+///
+/// An unmarked source already named `.mp3` in any case keeps its exact path, so
+/// the MP3 replaces it in place. Lowercasing `episode.MP3` instead would name the
+/// same file on a case-insensitive disk under a path that compares unequal, and
+/// the cleanup in [`convert_to_mp3`] would then delete the new MP3 as the original.
+fn reencoded_path(source: &Path, speed_mark: Option<&str>) -> PathBuf {
+    let Some(mark) = speed_mark else {
+        let already_mp3 = source
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("mp3"));
+        return if already_mp3 {
+            source.to_path_buf()
+        } else {
+            source.with_extension("mp3")
+        };
+    };
+    let stem = source
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    source.with_file_name(format!("{}{}.mp3", stem, mark))
+}
+
+/// Each setting of `podcast` in use that needs `ffmpeg`, in field order: the work
+/// it asks for, worded to follow "without", and how to turn it off, worded to
+/// follow "install ffmpeg, or".
+fn ffmpeg_settings_in_use(podcast: &Podcast) -> Vec<(String, &'static str)> {
+    let speed = podcast.playback_speed;
+    [
+        (
+            podcast.convert_to_mp3,
+            "converting to MP3".to_string(),
+            "turn off Convert To MP3",
+        ),
+        (
+            !speed.is_normal(),
+            format!("changing its speed to {}", speed),
+            "set Playback Speed to 1.0x",
+        ),
+        (
+            podcast.trim_silences,
+            "trimming silences".to_string(),
+            "turn off Trim Silences",
+        ),
+        (
+            podcast.level_volume,
+            "levelling the volume".to_string(),
+            "turn off Level Volume",
+        ),
+    ]
+    .into_iter()
+    .filter(|(in_use, ..)| *in_use)
+    .map(|(_, work, turn_off)| (work, turn_off))
+    .collect()
+}
+
+/// The warning for an episode that needs `ffmpeg` but is not a format AgentP
+/// recognises, naming the work it was saved without; tagging is named only when
+/// the podcast asks for it.
+fn unrecognised_format_message(podcast: &Podcast, feed_index: usize) -> String {
+    let mut skipped = skipped_ffmpeg_work(podcast);
+    if podcast.overwrite_tags || podcast.remove_images {
+        skipped.push("tagging".to_string());
+    }
+    format!(
+        "Episode {} is not a recognised audio format — saved as downloaded, without {}",
+        feed_index,
+        join_alternatives(&skipped)
+    )
+}
+
+/// The steps `ffmpeg` would have taken on an episode, each worded to follow "without".
+fn skipped_ffmpeg_work(podcast: &Podcast) -> Vec<String> {
+    ffmpeg_settings_in_use(podcast)
+        .into_iter()
+        .map(|(work, _)| work)
+        .collect()
+}
+
+/// `items` joined as alternatives: `a`, `a or b`, `a, b or c`.
+fn join_alternatives(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [only] => only.clone(),
+        [rest @ .., last] => format!("{} or {}", rest.join(", "), last),
+    }
+}
+
+/// The one warning a batch gives when `ffmpeg` is missing, naming the settings that need it.
+fn ffmpeg_missing_message(podcast: &Podcast) -> String {
+    if podcast.audio_effects().is_none() {
+        return "ffmpeg was not found on PATH, so episodes are kept in their original format \
+            — install ffmpeg or turn off Convert To MP3"
+            .to_string();
+    }
+    let (work, turn_off): (Vec<String>, Vec<&str>) =
+        ffmpeg_settings_in_use(podcast).into_iter().unzip();
+    format!(
+        "ffmpeg was not found on PATH, so episodes are saved as downloaded, without {} \
+            — install ffmpeg, or {}",
+        join_alternatives(&work),
+        turn_off.join(" and ")
+    )
+}
+
 /// Outcome of re-encoding one episode to MP3.
 enum Conversion {
     /// The MP3 is in place; carries the reason when the original could not be deleted.
@@ -439,7 +646,8 @@ enum Conversion {
     Failed(String),
 }
 
-/// Re-encodes `source` to MP3 at `target` with `ffmpeg`, keeping cover art and metadata.
+/// Re-encodes `source` to MP3 at `target` with `ffmpeg`, applying the planned effects,
+/// keeping cover art and metadata.
 ///
 /// `ffmpeg` writes to a `.part` file next to `target`, which is renamed into place only
 /// after it succeeds, and `source` is removed only after that, so every failure leaves
@@ -447,7 +655,7 @@ enum Conversion {
 /// copying a video stream fails, which happens for real video rather than cover art,
 /// the conversion is retried once with video dropped; if that fails too, both failures
 /// are reported. A run that exceeds [`FFMPEG_TIMEOUT`] is killed and not retried.
-async fn convert_to_mp3(source: &Path, target: &Path, input_format: &str) -> Conversion {
+async fn convert_to_mp3(source: &Path, target: &Path, reencode: Reencode) -> Conversion {
     let (source, target) = match (std::path::absolute(source), std::path::absolute(target)) {
         (Ok(source), Ok(target)) => (source, target),
         (Err(e), _) | (_, Err(e)) => {
@@ -458,9 +666,9 @@ async fn convert_to_mp3(source: &Path, target: &Path, input_format: &str) -> Con
     partial.push(".part");
     let partial = PathBuf::from(partial);
 
-    let mut result = run_ffmpeg(&source, &partial, input_format, FFMPEG_KEEP_ART_ARGS).await;
+    let mut result = run_ffmpeg(&source, &partial, reencode, FFMPEG_KEEP_ART_ARGS).await;
     if let FfmpegRun::Failed(first) = result {
-        result = match run_ffmpeg(&source, &partial, input_format, FFMPEG_DROP_VIDEO_ARGS).await {
+        result = match run_ffmpeg(&source, &partial, reencode, FFMPEG_DROP_VIDEO_ARGS).await {
             FfmpegRun::Failed(second) if second == first => FfmpegRun::Failed(first),
             FfmpegRun::Failed(second) => {
                 FfmpegRun::Failed(format!("{}; without video: {}", first, second))
@@ -520,15 +728,16 @@ const FFMPEG_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 async fn run_ffmpeg(
     source: &Path,
     output: &Path,
-    input_format: &str,
+    reencode: Reencode,
     stream_args: &[&str],
 ) -> FfmpegRun {
     let mut command = tokio::process::Command::new("ffmpeg");
     command
         .args(FFMPEG_INPUT_ARGS)
-        .args(["-f", input_format, "-i"])
+        .args(["-f", reencode.input_format, "-i"])
         .arg(file_url(source))
         .args(stream_args)
+        .args(reencode.filter_args())
         .args(FFMPEG_OUTPUT_ARGS)
         .arg(file_url(output))
         .stdin(Stdio::null())
@@ -620,15 +829,23 @@ fn ffmpeg_failure_reason(stderr: &[u8]) -> Option<String> {
     }
 }
 
-fn tag_title(podcast: &Podcast, feed_index: usize, episode_title: &str) -> String {
+/// The title tag AgentP writes: the episode title, after the episode number when
+/// Append Number To Title is on, and before `speed_mark` when Mark Speed added one.
+fn tag_title(
+    podcast: &Podcast,
+    feed_index: usize,
+    episode_title: &str,
+    speed_mark: Option<&str>,
+) -> String {
+    let mark = speed_mark.unwrap_or_default();
     if !podcast.append_number_to_title {
-        return episode_title.to_string();
+        return format!("{}{}", episode_title, mark);
     }
     let leading_zeros = match podcast.leading_zeros_amount {
         0 => String::new(),
         _ => get_leading_zeros(&podcast.leading_zeros_amount, feed_index),
     };
-    format!("{}{} {}", leading_zeros, feed_index, episode_title)
+    format!("{}{} {}{}", leading_zeros, feed_index, episode_title, mark)
 }
 
 /// Applies the podcast's tag settings as ID3; returns `false` when there was nothing to change.
@@ -777,6 +994,7 @@ pub(crate) fn sanitize_filename(filename: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::super::data::PlaybackSpeed;
     use super::*;
 
     #[test]
@@ -1066,17 +1284,276 @@ mod tests {
     }
 
     #[test]
-    fn only_positively_identified_non_mp3_formats_are_converted() {
+    fn only_positively_identified_formats_reach_ffmpeg() {
+        assert_eq!(AudioContainer::Mp3.ffmpeg_input_format(), Some("mp3"));
         assert_eq!(AudioContainer::Mpeg4.ffmpeg_input_format(), Some("mov"));
         assert_eq!(AudioContainer::Adts.ffmpeg_input_format(), Some("aac"));
         assert_eq!(AudioContainer::Ogg.ffmpeg_input_format(), Some("ogg"));
         assert_eq!(AudioContainer::Flac.ffmpeg_input_format(), Some("flac"));
         assert_eq!(AudioContainer::Wav.ffmpeg_input_format(), Some("wav"));
-        assert_eq!(AudioContainer::Mp3.ffmpeg_input_format(), None);
         assert_eq!(
             AudioContainer::Unknown.ffmpeg_input_format(),
             None,
             "an unidentified file must never reach ffmpeg, which would probe it"
+        );
+    }
+
+    fn podcast_with(convert_to_mp3: bool, speed: &str) -> Podcast {
+        Podcast {
+            convert_to_mp3,
+            playback_speed: PlaybackSpeed::parse(speed).unwrap(),
+            ..Podcast::default()
+        }
+    }
+
+    fn effects(speed: &str, trim_silences: bool, level_volume: bool) -> Reencode {
+        Reencode {
+            input_format: "mp3",
+            effects: AudioEffects {
+                speed: PlaybackSpeed::parse(speed).unwrap(),
+                trim_silences,
+                level_volume,
+            },
+        }
+    }
+
+    #[test]
+    fn reencode_plan_converts_only_non_mp3_without_effects() {
+        let converting = podcast_with(true, "1.0");
+
+        assert_eq!(Reencode::plan(&converting, AudioContainer::Mp3), None);
+        assert_eq!(
+            Reencode::plan(&converting, AudioContainer::Mpeg4),
+            Some(Reencode {
+                input_format: "mov",
+                effects: AudioEffects::default(),
+            })
+        );
+        assert_eq!(Reencode::plan(&converting, AudioContainer::Unknown), None);
+        assert_eq!(
+            Reencode::plan(&podcast_with(false, "1.0"), AudioContainer::Mpeg4),
+            None
+        );
+    }
+
+    #[test]
+    fn reencode_plan_applies_effects_to_every_identified_format() {
+        let faster = podcast_with(false, "1.5");
+        let trimmed = Podcast {
+            trim_silences: true,
+            ..Podcast::default()
+        };
+        let levelled = Podcast {
+            level_volume: true,
+            ..Podcast::default()
+        };
+
+        for podcast in [&faster, &trimmed, &levelled] {
+            for container in [
+                AudioContainer::Mp3,
+                AudioContainer::Mpeg4,
+                AudioContainer::Ogg,
+            ] {
+                assert!(Reencode::plan(podcast, container).is_some());
+            }
+            assert_eq!(Reencode::plan(podcast, AudioContainer::Unknown), None);
+        }
+        assert_eq!(
+            Reencode::plan(
+                &Podcast {
+                    mark_speed: true,
+                    ..Podcast::default()
+                },
+                AudioContainer::Mp3
+            ),
+            None,
+            "Mark Speed alone changes no audio"
+        );
+    }
+
+    #[test]
+    fn audio_filter_is_absent_without_effects() {
+        assert_eq!(effects("1.0", false, false).audio_filter(), None);
+        assert!(effects("1.0", false, false).filter_args().is_empty());
+    }
+
+    #[test]
+    fn audio_filter_uses_one_atempo_up_to_double_speed() {
+        let filter = |speed| effects(speed, false, false).audio_filter();
+
+        assert_eq!(filter("0.5").as_deref(), Some("atempo=0.5"));
+        assert_eq!(filter("0.95").as_deref(), Some("atempo=0.95"));
+        assert_eq!(filter("1.25").as_deref(), Some("atempo=1.25"));
+        assert_eq!(filter("2.0").as_deref(), Some("atempo=2"));
+    }
+
+    #[test]
+    fn audio_filter_chains_atempo_above_double_speed() {
+        let filter = |speed| effects(speed, false, false).audio_filter();
+
+        assert_eq!(filter("2.1").as_deref(), Some("atempo=2,atempo=1.05"));
+        assert_eq!(filter("2.37").as_deref(), Some("atempo=2,atempo=1.185"));
+        assert_eq!(filter("3.0").as_deref(), Some("atempo=2,atempo=1.5"));
+    }
+
+    #[test]
+    fn audio_filter_trims_then_levels_then_changes_tempo() {
+        assert_eq!(
+            effects("1.5", true, true).audio_filter().as_deref(),
+            Some(
+                "silenceremove=stop_periods=-1:stop_threshold=-45dB:stop_duration=0.4:\
+                    stop_silence=0.2,dynaudnorm,atempo=1.5"
+            )
+        );
+        assert_eq!(
+            effects("1.0", false, true).audio_filter().as_deref(),
+            Some("dynaudnorm")
+        );
+    }
+
+    #[test]
+    fn filter_args_drop_chapters_and_length_only_when_timing_changes() {
+        assert_eq!(
+            effects("1.5", false, false).filter_args(),
+            [
+                "-filter:a",
+                "atempo=1.5",
+                "-map_chapters",
+                "-1",
+                "-metadata",
+                "TLEN="
+            ]
+        );
+        assert!(
+            effects("1.0", true, false)
+                .filter_args()
+                .contains(&"-map_chapters".to_string())
+        );
+        assert_eq!(
+            effects("1.0", false, true).filter_args(),
+            ["-filter:a", "dynaudnorm"],
+            "levelling keeps the timing, so chapters stay right"
+        );
+    }
+
+    #[test]
+    fn speed_mark_names_the_speed_only_when_it_changed() {
+        assert_eq!(
+            effects("1.5", false, false).speed_mark().as_deref(),
+            Some(" (1.5x)")
+        );
+        assert_eq!(
+            effects("1.25", true, false).speed_mark().as_deref(),
+            Some(" (1.25x)")
+        );
+        assert_eq!(effects("1.0", true, true).speed_mark(), None);
+    }
+
+    #[test]
+    fn reencoded_path_adds_the_speed_mark_before_the_mp3_extension() {
+        let source = Path::new("Pod").join("episode.m4a");
+
+        assert_eq!(
+            reencoded_path(&source, None),
+            Path::new("Pod").join("episode.mp3")
+        );
+        assert_eq!(
+            reencoded_path(&source, Some(" (1.5x)")),
+            Path::new("Pod").join("episode (1.5x).mp3")
+        );
+        assert_eq!(
+            reencoded_path(&Path::new("Pod").join("ep1.mp3"), Some(" (2.0x)")),
+            Path::new("Pod").join("ep1 (2.0x).mp3")
+        );
+    }
+
+    #[test]
+    fn an_unrecognised_format_names_tagging_only_when_the_podcast_tags() {
+        let untagged = Podcast {
+            trim_silences: true,
+            overwrite_tags: false,
+            remove_images: false,
+            ..Podcast::default()
+        };
+        assert_eq!(
+            unrecognised_format_message(&untagged, 7),
+            "Episode 7 is not a recognised audio format — saved as downloaded, \
+             without trimming silences"
+        );
+
+        let tagged = Podcast {
+            overwrite_tags: true,
+            ..untagged
+        };
+        assert!(
+            unrecognised_format_message(&tagged, 7)
+                .ends_with("without trimming silences or tagging"),
+            "{}",
+            unrecognised_format_message(&tagged, 7)
+        );
+    }
+
+    #[test]
+    fn an_unmarked_reencode_of_an_mp3_keeps_the_exact_source_path() {
+        for name in ["episode.mp3", "episode.MP3", "episode.Mp3"] {
+            let source = Path::new("Pod").join(name);
+            assert_eq!(
+                reencoded_path(&source, None),
+                source,
+                "on a case-insensitive disk episode.mp3 is episode.MP3, so a target that \
+                 differs only in case would make the cleanup delete the new file"
+            );
+        }
+    }
+
+    #[test]
+    fn tag_title_puts_the_speed_mark_after_the_numbered_title() {
+        let podcast = Podcast {
+            append_number_to_title: true,
+            leading_zeros_amount: 2,
+            ..Podcast::default()
+        };
+
+        assert_eq!(
+            tag_title(&podcast, 7, "Ep", Some(" (1.5x)")),
+            "007 Ep (1.5x)"
+        );
+        assert_eq!(tag_title(&podcast, 7, "Ep", None), "007 Ep");
+        let plain = Podcast {
+            append_number_to_title: false,
+            ..podcast
+        };
+        assert_eq!(tag_title(&plain, 7, "Ep", Some(" (0.8x)")), "Ep (0.8x)");
+    }
+
+    #[test]
+    fn ffmpeg_messages_name_only_the_settings_in_use() {
+        let missing = ffmpeg_missing_message(&podcast_with(false, "1.5"));
+        assert!(missing.contains("changing its speed to 1.5x"), "{missing}");
+        assert!(missing.contains("set Playback Speed to 1.0x"), "{missing}");
+        assert!(!missing.contains("Convert To MP3"), "{missing}");
+
+        let all = Podcast {
+            trim_silences: true,
+            level_volume: true,
+            ..podcast_with(true, "2.0")
+        };
+        assert_eq!(
+            join_alternatives(&skipped_ffmpeg_work(&all)),
+            "converting to MP3, changing its speed to 2.0x, trimming silences or levelling the volume"
+        );
+
+        assert_eq!(
+            ffmpeg_missing_message(&podcast_with(true, "1.0")),
+            "ffmpeg was not found on PATH, so episodes are kept in their original format \
+                — install ffmpeg or turn off Convert To MP3",
+            "the convert-only warning keeps its wording from before audio effects"
+        );
+        assert_eq!(
+            Reencode::plan(&podcast_with(true, "2.0"), AudioContainer::Ogg)
+                .unwrap()
+                .describe(7),
+            "re-encode episode 7 to MP3 at 2.0x"
         );
     }
 

@@ -1,4 +1,4 @@
-"""Regenerate the README's four screenshots and four GIFs from the real TUI.
+"""Regenerate the README's five screenshots and five GIFs from the real TUI.
 
 This is Linux-only documentation tooling, not part of the AgentP application.
 Run from the repository root with network access for live RSS feeds:
@@ -11,7 +11,7 @@ Run from the repository root with network access for live RSS feeds:
 Install DejaVu Sans and Sans Mono, including Bold and Oblique faces, under
 /usr/share/fonts/truetype/dejavu (Debian/Ubuntu: fonts-dejavu-core and
 fonts-dejavu-extra), or point AGENTP_MEDIA_FONTS at a folder holding them.
-The script overwrites the eight files in docs/assets; inspect them before
+The script overwrites the ten files in docs/assets; inspect them before
 committing. Episode titles and dates vary with live feeds.
 
 Each walkthrough starts target/debug/agentp in a pseudo-terminal with a
@@ -23,8 +23,9 @@ Pauses sample live output to preserve animation, then frames become looping GIFs
 The walkthroughs browse and select episodes, search Merge Conflict's episodes by word, date range and exclusion
 and jump to one by number, filter the command palette and visit configuration, and
 prepopulate The Pragmatic Engineer from its RSS feed after a URL that is not a
-feed shows why Prepopulate failed. They never download audio or edit the
-user's configuration.
+feed shows why Prepopulate failed, and set Merge Conflict's playback speed and
+audio effects in its editor without saving. They never download audio or edit
+the user's configuration.
 """
 
 import codecs
@@ -510,8 +511,42 @@ def add():
         t.gif("add-from-feed.gif")
 
 
+def speed():
+    """Capture Merge Conflict's editor setting a playback speed and audio effects."""
+    with Terminal() as t:
+        t.send(b"j")
+        t.capture(700, expected=("Merge Conflict",))
+        t.send(b"e")
+        t.capture(1200, expected=("> Merge Conflict", "Playback Speed"))
+        t.send(b"G")
+        t.send(b"kkk")
+        t.capture(1000, expected=("< 1.0x >",))
+        for _ in range(10):
+            t.send(b"\x1b[C")
+            t.capture(150)
+        t.capture(1200, expected=("< 1.5x >", "Mark Speed"))
+        for _ in range(3):
+            t.send(b"j")
+            t.send(b" ")
+            t.capture(700)
+        t.send(b"kkk")
+        t.capture(900, expected=("< 1.5x >",))
+        t.send(b"\r")
+        t.send(b"\x7f" * 3)
+        for ch in b"1.35":
+            t.send(bytes([ch]))
+            t.capture(200)
+        t.send(b"\r")
+        t.capture(2600, "podcast-editor.png", ("< 1.35x >", "Mark Speed"))
+        t.gif("playback-speed.gif")
+        t.send(b"\x1b")
+        t.send(b"d")
+        t.wait_for(lambda: "Podcasts" in t.text())
+
+
 if __name__ == "__main__":
     browse()
     search()
     palette()
     add()
+    speed()

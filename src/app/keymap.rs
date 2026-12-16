@@ -16,8 +16,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use super::add_podcast_wizard::{WIZARD_STEPS, WizardStepKind};
 use super::episode_filter::EpisodePrompt;
 use super::state::{
-    App, ConfigDialog, ConfigEditMode, PODCAST_FIELD_BOOL_START, PODCAST_FIELD_USIZE,
-    PodcastEditorTarget, Screen,
+    App, ConfigDialog, ConfigEditMode, PodcastEditorTarget, Screen, is_bool_field, is_stepper_field,
 };
 
 /// A key press: a key code plus the modifiers that must accompany it.
@@ -341,7 +340,7 @@ pub enum KeyContext {
     WizardModeSelect,
     WizardText,
     WizardBool,
-    WizardUsize,
+    WizardStepper,
     About,
 }
 
@@ -370,7 +369,7 @@ pub const ALL_CONTEXTS: &[KeyContext] = &[
     KeyContext::WizardModeSelect,
     KeyContext::WizardText,
     KeyContext::WizardBool,
-    KeyContext::WizardUsize,
+    KeyContext::WizardStepper,
     KeyContext::About,
 ];
 
@@ -405,12 +404,11 @@ fn config_row_is_download_dir(app: &App) -> bool {
 }
 
 fn editor_field_is_bool(app: &App) -> bool {
-    let field = app.podcast_editor.list_state.selected().unwrap_or(0);
-    (PODCAST_FIELD_BOOL_START..PODCAST_FIELD_USIZE).contains(&field)
+    is_bool_field(app.podcast_editor.list_state.selected().unwrap_or(0))
 }
 
-fn editor_field_is_usize(app: &App) -> bool {
-    app.podcast_editor.list_state.selected() == Some(PODCAST_FIELD_USIZE)
+fn editor_field_is_stepper(app: &App) -> bool {
+    is_stepper_field(app.podcast_editor.list_state.selected().unwrap_or(0))
 }
 
 fn editor_edits_template(app: &App) -> bool {
@@ -904,7 +902,7 @@ static EDITOR_ADJUST: Binding = Binding {
         (Key::plain(KeyCode::Right), Action::EditorIncrement),
         (Key::ch('+'), Action::EditorIncrement),
     ],
-    enabled: Some(editor_field_is_usize),
+    enabled: Some(editor_field_is_stepper),
     hint_when: None,
 };
 
@@ -1212,7 +1210,7 @@ static WIZARD_BOOL_BINDINGS: &[&Binding] = &[
     &WIZARD_CANCEL,
 ];
 
-static WIZARD_USIZE_BINDINGS: &[&Binding] =
+static WIZARD_STEPPER_BINDINGS: &[&Binding] =
     &[&WIZARD_ADJUST, &WIZARD_NEXT, &WIZARD_PREV, &WIZARD_CANCEL];
 
 static ABOUT_OPEN_ISSUE: Binding = Binding {
@@ -1279,7 +1277,7 @@ pub fn context_bindings(context: KeyContext) -> &'static [&'static Binding] {
         KeyContext::WizardModeSelect => WIZARD_MODE_SELECT_BINDINGS,
         KeyContext::WizardText => WIZARD_TEXT_BINDINGS,
         KeyContext::WizardBool => WIZARD_BOOL_BINDINGS,
-        KeyContext::WizardUsize => WIZARD_USIZE_BINDINGS,
+        KeyContext::WizardStepper => WIZARD_STEPPER_BINDINGS,
         KeyContext::About => ABOUT_BINDINGS,
     }
 }
@@ -1395,7 +1393,7 @@ impl App {
                     match WIZARD_STEPS[self.add_podcast.step].kind {
                         WizardStepKind::Text => KeyContext::WizardText,
                         WizardStepKind::Bool => KeyContext::WizardBool,
-                        WizardStepKind::Usize => KeyContext::WizardUsize,
+                        WizardStepKind::Stepper => KeyContext::WizardStepper,
                     }
                 }
             }
@@ -1408,7 +1406,10 @@ impl App {
 mod tests {
     use super::super::test_app_one_podcast as test_app;
     use super::*;
-    use crate::app::PODCAST_FIELD_COUNT;
+    use crate::app::{
+        PODCAST_FIELD_BOOL_START, PODCAST_FIELD_COUNT, PODCAST_FIELD_LEADING_ZEROS,
+        PODCAST_FIELD_PLAYBACK_SPEED, PODCAST_FIELD_TRIM_SILENCES,
+    };
 
     fn press(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
@@ -1689,7 +1690,7 @@ mod tests {
 
         app.podcast_editor
             .list_state
-            .select(Some(PODCAST_FIELD_USIZE));
+            .select(Some(PODCAST_FIELD_LEADING_ZEROS));
         assert!(shown(&app).contains(&("+/-".to_string(), "Adjust")));
 
         app.podcast_editor.list_state.select(Some(0));
@@ -1754,15 +1755,17 @@ mod tests {
             ],
         );
 
-        assert_hints(
-            &wizard_app(PODCAST_FIELD_USIZE),
-            &[
-                ("←/→", "Adjust"),
-                ("Enter", "Next"),
-                ("Backspace", "Back"),
-                ("Esc", "Cancel"),
-            ],
-        );
+        for stepper in [PODCAST_FIELD_LEADING_ZEROS, PODCAST_FIELD_PLAYBACK_SPEED] {
+            assert_hints(
+                &wizard_app(stepper),
+                &[
+                    ("←/→", "Adjust"),
+                    ("Enter", "Next"),
+                    ("Backspace", "Back"),
+                    ("Esc", "Cancel"),
+                ],
+            );
+        }
 
         assert_hints(
             &wizard_app(PODCAST_FIELD_COUNT - 1),
@@ -1900,17 +1903,24 @@ mod tests {
     }
 
     #[test]
-    fn the_editor_adjusts_numbers_only_on_the_numeric_field() {
+    fn the_editor_adjusts_numbers_only_on_the_stepper_fields() {
         let mut app = editor_app(PodcastEditorTarget::Existing(0));
-        app.podcast_editor.list_state.select(Some(0));
-        assert_eq!(resolve_context(&app, &press(KeyCode::Char('+'))), None);
-        app.podcast_editor
-            .list_state
-            .select(Some(PODCAST_FIELD_USIZE));
-        assert_eq!(
-            resolve_context(&app, &press(KeyCode::Char('+'))),
-            Some(Action::EditorIncrement)
-        );
+        for field in [
+            0,
+            PODCAST_FIELD_BOOL_START,
+            PODCAST_FIELD_TRIM_SILENCES,
+            PODCAST_FIELD_COUNT - 1,
+        ] {
+            app.podcast_editor.list_state.select(Some(field));
+            assert_eq!(resolve_context(&app, &press(KeyCode::Char('+'))), None);
+        }
+        for field in [PODCAST_FIELD_LEADING_ZEROS, PODCAST_FIELD_PLAYBACK_SPEED] {
+            app.podcast_editor.list_state.select(Some(field));
+            assert_eq!(
+                resolve_context(&app, &press(KeyCode::Char('+'))),
+                Some(Action::EditorIncrement)
+            );
+        }
     }
 
     #[test]

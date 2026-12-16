@@ -137,6 +137,10 @@ async fn podcast_show(args: ShowPodcastArgs) -> Result<()> {
         bool_label(p.append_number_to_title)
     );
     println!("Leading zeros:         {}", p.leading_zeros_amount);
+    println!("Playback speed:        {}", p.playback_speed);
+    println!("Trim silences:         {}", bool_label(p.trim_silences));
+    println!("Level volume:          {}", bool_label(p.level_volume));
+    println!("Mark speed:            {}", bool_label(p.mark_speed));
 
     let folder = std::path::Path::new(&config.download_dir_location).join(p.effective_album_name());
     println!("Download folder:       {}", folder.display());
@@ -259,6 +263,18 @@ fn apply_podcast_fields(podcast: &mut Podcast, fields: PodcastFieldArgs) {
     if let Some(v) = fields.leading_zeros_amount {
         podcast.leading_zeros_amount = v;
     }
+    if let Some(v) = fields.playback_speed {
+        podcast.playback_speed = v;
+    }
+    if let Some(v) = fields.trim_silences {
+        podcast.trim_silences = v;
+    }
+    if let Some(v) = fields.level_volume {
+        podcast.level_volume = v;
+    }
+    if let Some(v) = fields.mark_speed {
+        podcast.mark_speed = v;
+    }
 }
 
 async fn podcast_add(args: AddPodcastArgs) -> Result<()> {
@@ -284,11 +300,10 @@ async fn podcast_add(args: AddPodcastArgs) -> Result<()> {
 
     apply_podcast_fields(&mut podcast, args.fields);
     let name = podcast.name.clone();
-    let converts = podcast.convert_to_mp3;
     config.podcasts.push(podcast);
     save_config(&config)?;
     println!("Added podcast \"{}\".", name);
-    warn_if_conversion_lacks_ffmpeg(converts);
+    warn_if_settings_lack_ffmpeg(config.podcasts.last().expect("just pushed"));
     Ok(())
 }
 
@@ -305,17 +320,49 @@ fn podcast_edit(args: EditPodcastArgs) -> Result<()> {
     apply_podcast_fields(podcast, args.fields);
     save_config(&config)?;
     println!("Updated podcast \"{}\".", config.podcasts[idx].name);
-    warn_if_conversion_lacks_ffmpeg(config.podcasts[idx].convert_to_mp3);
+    warn_if_settings_lack_ffmpeg(&config.podcasts[idx]);
     Ok(())
 }
 
-/// Tells the user, without failing, that Convert To MP3 is on but `ffmpeg` cannot run.
-fn warn_if_conversion_lacks_ffmpeg(convert_to_mp3: bool) {
-    if convert_to_mp3 && !crate::podcast::ffmpeg::probe() {
+/// Tells the user, without failing, that a setting needing `ffmpeg` is on but
+/// `ffmpeg` cannot run.
+fn warn_if_settings_lack_ffmpeg(podcast: &Podcast) {
+    if !podcast.uses_ffmpeg() || crate::podcast::ffmpeg::probe() {
+        return;
+    }
+    if podcast.convert_to_mp3 {
         eprintln!(
             "Warning: Convert To MP3 is on, but ffmpeg was not found on PATH. Episodes that \
              are not MP3 will be kept in their original format until ffmpeg is installed."
         );
+    }
+    if !podcast.playback_speed.is_normal() {
+        eprintln!(
+            "Warning: Playback speed is {}, but ffmpeg was not found on PATH. Episodes will \
+             be kept at their original speed until ffmpeg is installed.",
+            podcast.playback_speed
+        );
+    }
+    if podcast.trim_silences {
+        eprintln!(
+            "Warning: Trim Silences is on, but ffmpeg was not found on PATH. Silences will \
+             stay untrimmed until ffmpeg is installed."
+        );
+    }
+    if podcast.level_volume {
+        eprintln!(
+            "Warning: Level Volume is on, but ffmpeg was not found on PATH. The volume will \
+             stay as recorded until ffmpeg is installed."
+        );
+    }
+}
+
+/// `text` with its first letter in upper case, for a label that starts a line.
+fn capitalize_first(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
     }
 }
 
@@ -402,8 +449,18 @@ async fn run_download(args: DownloadArgs) -> Result<()> {
             DownloadEvent::Completed { episode_name } => {
                 println!("  Downloaded: {}", episode_name);
             }
-            DownloadEvent::Converted { episode_name } => {
-                println!("  Converted to MP3: {}", episode_name);
+            DownloadEvent::Reencoding { episode_name } => {
+                println!("  Re-encoding: {}", episode_name);
+            }
+            DownloadEvent::Converted {
+                episode_name,
+                effects,
+            } => {
+                println!(
+                    "  {}: {}",
+                    capitalize_first(&effects.reencode_label()),
+                    episode_name
+                );
             }
             DownloadEvent::Tagged { episode_name } => {
                 println!("  Tagged: {}", episode_name);
@@ -462,13 +519,17 @@ fn run_config(command: ConfigCommand) -> Result<()> {
                 bool_label(d.append_number_to_title)
             );
             println!("  leading_zeros:         {}", d.leading_zeros_amount);
+            println!("  playback_speed:        {}", d.playback_speed);
+            println!("  trim_silences:         {}", bool_label(d.trim_silences));
+            println!("  level_volume:          {}", bool_label(d.level_volume));
+            println!("  mark_speed:            {}", bool_label(d.mark_speed));
             println!();
             println!(
                 "ffmpeg:         {}",
                 if crate::podcast::ffmpeg::probe() {
                     "found"
                 } else {
-                    "not found on PATH (needed only for Convert To MP3)"
+                    "not found on PATH (needed only for Convert To MP3, Playback Speed, Trim Silences and Level Volume)"
                 }
             );
             println!();
@@ -496,8 +557,25 @@ fn run_config(command: ConfigCommand) -> Result<()> {
             if let Some(style) = args.banner_style {
                 config.banner_style = style;
             }
+            let template_before = config.default_podcast.audio_effects();
+            let template = &mut config.default_podcast;
+            if let Some(speed) = args.default_playback_speed {
+                template.playback_speed = speed;
+            }
+            if let Some(on) = args.default_trim_silences {
+                template.trim_silences = on;
+            }
+            if let Some(on) = args.default_level_volume {
+                template.level_volume = on;
+            }
+            if let Some(on) = args.default_mark_speed {
+                template.mark_speed = on;
+            }
             save_config(&config)?;
             println!("Config updated.");
+            if config.default_podcast.audio_effects() != template_before {
+                warn_if_settings_lack_ffmpeg(&config.default_podcast);
+            }
             Ok(())
         }
         ConfigCommand::Path => {

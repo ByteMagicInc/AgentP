@@ -2,7 +2,7 @@
 
 use clap::{ArgGroup, Args, Parser, Subcommand};
 
-use crate::podcast::{BannerStyle, DefaultMode};
+use crate::podcast::{BannerStyle, DefaultMode, PlaybackSpeed};
 
 #[derive(Parser)]
 #[command(
@@ -183,6 +183,30 @@ pub struct PodcastFieldArgs {
     pub append_number_to_title: Option<bool>,
     #[arg(long, help = "Number of leading zeros before episode number (0 = off)")]
     pub leading_zeros_amount: Option<usize>,
+    #[arg(
+        long,
+        value_name = "SPEED",
+        value_parser = PlaybackSpeed::parse,
+        help = "Re-encode downloads to MP3 at this speed with ffmpeg, keeping the pitch: \
+            0.5 to 3.0 with up to two decimals, such as 1.25 (1.0 = unchanged)"
+    )]
+    pub playback_speed: Option<PlaybackSpeed>,
+    #[arg(
+        long,
+        help = "Shorten pauses longer than about 0.6 s to about 0.6 s with ffmpeg (re-encodes to MP3)"
+    )]
+    pub trim_silences: Option<bool>,
+    #[arg(
+        long,
+        help = "Even out loud and quiet stretches with ffmpeg (re-encodes to MP3)"
+    )]
+    pub level_volume: Option<bool>,
+    #[arg(
+        long,
+        help = "Add the speed to the file name and written title, such as \"Episode (1.5x)\", \
+            when the playback speed is not 1.0"
+    )]
+    pub mark_speed: Option<bool>,
 }
 
 #[derive(Args)]
@@ -237,6 +261,32 @@ pub struct ConfigSetArgs {
         help = "Set the TUI banner wordmark (joined or ascii)"
     )]
     pub banner_style: Option<BannerStyle>,
+    #[arg(
+        long,
+        value_name = "SPEED",
+        value_parser = PlaybackSpeed::parse,
+        help = "Set the playback speed new podcasts start with: 0.5 to 3.0 with up to two \
+            decimals (1.0 = unchanged)"
+    )]
+    pub default_playback_speed: Option<PlaybackSpeed>,
+    #[arg(
+        long,
+        value_name = "BOOL",
+        help = "Set whether new podcasts trim silences"
+    )]
+    pub default_trim_silences: Option<bool>,
+    #[arg(
+        long,
+        value_name = "BOOL",
+        help = "Set whether new podcasts level the volume"
+    )]
+    pub default_level_volume: Option<bool>,
+    #[arg(
+        long,
+        value_name = "BOOL",
+        help = "Set whether new podcasts mark a changed speed in the file name and title"
+    )]
+    pub default_mark_speed: Option<bool>,
 }
 
 #[derive(Subcommand)]

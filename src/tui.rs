@@ -112,15 +112,7 @@ fn apply_list_jump(app: &mut App, context: KeyContext, code: KeyCode) -> bool {
         KeyContext::EditPodcastSelect => {
             app::apply_list_jump(&mut app.edit_podcast_select_state, podcast_count, 0, code)
         }
-        KeyContext::EditorNavigate => {
-            let floor = app.podcast_editor_first_field();
-            app::apply_list_jump(
-                &mut app.podcast_editor.list_state,
-                app::PODCAST_FIELD_COUNT,
-                floor,
-                code,
-            )
-        }
+        KeyContext::EditorNavigate => app.podcast_editor_apply_list_jump(code),
         _ => false,
     }
 }
@@ -153,20 +145,22 @@ fn type_into_buffer(app: &mut App, context: KeyContext, code: KeyCode) {
 }
 
 /// Applies `action`, then re-checks for `ffmpeg` in the background whenever it
-/// turned Convert To MP3 on in the editor or the wizard, including by opening the
-/// wizard with a template that already has it on.
+/// turned on a setting that needs it in the editor or the wizard
+/// ([`Podcast::uses_ffmpeg`](podcast::Podcast::uses_ffmpeg): Convert To MP3 or an
+/// audio effect). Opening the wizard with a template that already uses `ffmpeg`
+/// counts too.
 fn apply_action(app: &mut App, action: Action, channels: &mut Channels) {
-    let was_converting = editing_convert_to_mp3(app);
+    let was_using_ffmpeg = editing_ffmpeg_settings(app);
     dispatch_action(app, action, channels);
-    if !was_converting && editing_convert_to_mp3(app) {
+    if !was_using_ffmpeg && editing_ffmpeg_settings(app) {
         podcast::ffmpeg::refresh_in_background();
     }
 }
 
-fn editing_convert_to_mp3(app: &App) -> bool {
+fn editing_ffmpeg_settings(app: &App) -> bool {
     match app.screen {
-        Screen::EditPodcast => app.podcast_editor.working_copy.convert_to_mp3,
-        Screen::AddPodcast => app.add_podcast.podcast.convert_to_mp3,
+        Screen::EditPodcast => app.podcast_editor.working_copy.uses_ffmpeg(),
+        Screen::AddPodcast => app.add_podcast.podcast.uses_ffmpeg(),
         _ => false,
     }
 }
@@ -336,8 +330,8 @@ fn dispatch_action(app: &mut App, action: Action, channels: &mut Channels) {
         Action::EditorDown => app.podcast_editor_move_down(),
         Action::EditorActivateField => app.podcast_editor_activate_field(),
         Action::EditorToggleBool => app.podcast_editor_toggle_bool(),
-        Action::EditorIncrement => app.podcast_editor_increment_usize(1),
-        Action::EditorDecrement => app.podcast_editor_increment_usize(-1),
+        Action::EditorIncrement => app.podcast_editor_step_field(1),
+        Action::EditorDecrement => app.podcast_editor_step_field(-1),
         Action::EditorRestoreField => app.podcast_editor_restore_default(),
         Action::EditorResetAll => app.podcast_editor_reset_all_defaults(),
         Action::EditorSave => {
@@ -408,8 +402,8 @@ fn dispatch_action(app: &mut App, action: Action, channels: &mut Channels) {
         }
         Action::WizardPrev => app.add_podcast_prev(),
         Action::WizardToggleBool => app.add_podcast_toggle_bool(),
-        Action::WizardIncrement => app.add_podcast_adjust_usize(1),
-        Action::WizardDecrement => app.add_podcast_adjust_usize(-1),
+        Action::WizardIncrement => app.add_podcast_step_field(1),
+        Action::WizardDecrement => app.add_podcast_step_field(-1),
         Action::WizardCancel => app.screen = Screen::Config,
 
         Action::Paste => {
