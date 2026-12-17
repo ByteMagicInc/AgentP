@@ -181,11 +181,16 @@ fn spawn_episode_fetch(
 
 /// Clear cached feeds and drop any in-flight episode fetch receiver so a late
 /// pre-refresh response cannot repopulate the cache. If the episode screen is
-/// actively loading, restarts its fetch so it never stalls.
+/// actively loading or showing a load error, restarts its fetch so it never
+/// stalls or stays stuck on a stale error.
 fn clear_feed_cache(app: &mut App, channels: &mut Channels) {
     app.feed_cache.clear();
-    if app.screen == Screen::EpisodeSelect && app.loading_episodes {
+    if app.screen == Screen::EpisodeSelect
+        && (app.loading_episodes || app.episode_load_error.is_some())
+    {
+        app.episode_load_error = None;
         if let Some(podcast) = app.config.podcasts.get(app.selected_podcast_index()) {
+            app.loading_episodes = true;
             channels.episodes = spawn_episode_fetch(podcast.feed_url.clone());
         } else {
             let (_tx, rx) = mpsc::unbounded_channel();
@@ -896,5 +901,75 @@ mod tests {
             Err("network error".into()),
         );
         assert!(app.episode_load_error.is_none());
+    }
+
+    #[tokio::test]
+    async fn refresh_feeds_restarts_loading_or_failed_episode_fetch() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let feed_xml = r#"<?xml version="1.0"?><rss version="2.0"><channel><title>Show</title><item><title>Refreshed Ep</title></item></channel></rss>"#;
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut req = [0u8; 1024];
+                let _ = stream.read(&mut req).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/rss+xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    feed_xml.len(),
+                    feed_xml
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let mut app = app::test_app_one_podcast();
+        app.config.podcasts[0].feed_url = format!("http://{addr}/feed.xml");
+        app.enter_episode_select();
+        assert!(app.loading_episodes);
+
+        let (_tx1, rx1) = mpsc::unbounded_channel();
+        let (_tx2, rx2) = mpsc::unbounded_channel();
+        let (_tx3, rx3) = mpsc::unbounded_channel();
+        let (_tx4, rx4) = mpsc::unbounded_channel();
+        let mut channels = Channels {
+            latest: rx1,
+            episodes: rx2,
+            downloads: rx3,
+            feed_info: rx4,
+        };
+
+        dispatch_action(&mut app, Action::RefreshFeeds, &mut channels);
+        assert!(app.loading_episodes);
+        assert!(app.episode_load_error.is_none());
+        let (url, res) = channels
+            .episodes
+            .recv()
+            .await
+            .expect("restarted episode fetch should stay live");
+        apply_episodes_update(&mut app, url, res);
+        assert!(!app.loading_episodes);
+        assert_eq!(app.episodes.len(), 1);
+        assert_eq!(app.episodes[0].title, "Refreshed Ep");
+
+        app.episode_load_error = Some("previous failure".into());
+        dispatch_action(&mut app, Action::RefreshFeeds, &mut channels);
+        assert!(app.loading_episodes);
+        assert!(app.episode_load_error.is_none());
+        let (url, res) = channels
+            .episodes
+            .recv()
+            .await
+            .expect("failed episode screen should retry on refresh");
+        apply_episodes_update(&mut app, url, res);
+        assert!(!app.loading_episodes);
+        assert!(app.episode_load_error.is_none());
+        assert_eq!(app.episodes[0].title, "Refreshed Ep");
+
+        server.abort();
     }
 }
