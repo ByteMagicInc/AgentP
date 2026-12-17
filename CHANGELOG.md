@@ -6,6 +6,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-17
+
 ### Changed
 
 - AgentP reuses HTTP connections and accepts gzip, Brotli, and deflate compression. It parses RSS feeds as they arrive. Latest-episode checks stop after the first item, and metadata checks stop once AgentP finds both the channel title and an `<itunes:author>` or reaches the end of the channel.
