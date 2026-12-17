@@ -23,6 +23,7 @@ use crate::app::{App, Screen};
 
 use about::draw_about;
 use add_podcast::draw_add_podcast;
+pub(crate) use banner::next_frame_delay as banner_next_frame_delay;
 use command_palette::draw_command_palette;
 use config::draw_config;
 use download::draw_download_progress;

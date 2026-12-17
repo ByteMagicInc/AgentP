@@ -140,14 +140,7 @@ pub(super) fn draw_episode_select(frame: &mut Frame, app: &mut App) {
         .block(styled_block("Episodes"));
         frame.render_widget(empty, chunks[2]);
     } else {
-        let number_digits = app
-            .episodes
-            .iter()
-            .map(|episode| episode.feed_index)
-            .max()
-            .unwrap_or(0)
-            .to_string()
-            .len();
+        let number_digits = app.max_feed_index.to_string().len();
         let inner_width = styled_block("Episodes").inner(chunks[2]).width as usize;
         let text_width = inner_width
             .saturating_sub(HIGHLIGHT_SYMBOL.width())
@@ -179,7 +172,12 @@ pub(super) fn draw_episode_select(frame: &mut Frame, app: &mut App) {
                     Style::default().fg(GAUGE_FG).add_modifier(Modifier::BOLD)
                 };
 
-                let row = episode_row(&ep.title, &format_date(ep.pub_date.as_deref()), text_width);
+                let display_date = app
+                    .episode_search_index
+                    .get(i)
+                    .map(|entry| entry.display_date())
+                    .unwrap_or("");
+                let row = episode_row(&ep.title, display_date, text_width);
 
                 let number = format!("{:>width$} ", ep.feed_index, width = number_digits);
 
@@ -362,12 +360,7 @@ fn episode_bar(app: &App, width: usize) -> Option<Line<'static>> {
             ]))
         }
         Some(EpisodePrompt::Jump) => {
-            let newest = app
-                .episodes
-                .iter()
-                .map(|episode| episode.feed_index)
-                .max()
-                .unwrap_or(0);
+            let newest = app.max_feed_index;
             let prefix = " Go to episode #: ";
             let number = fit_tail(
                 &app.episode_jump_buffer,

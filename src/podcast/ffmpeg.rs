@@ -6,9 +6,12 @@
 //! `ffmpeg` there reports a missing or broken binary on its own.
 
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
+
+use tokio::sync::Notify;
 
 /// What the latest finished check found out about `ffmpeg`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,6 +28,8 @@ const MISSING: u8 = 2;
 
 static LAST_RESULT: AtomicU8 = AtomicU8::new(UNKNOWN);
 static CHECK_RUNNING: AtomicBool = AtomicBool::new(false);
+static CHECK_GENERATION: AtomicU64 = AtomicU64::new(0);
+static STATUS_NOTIFY: LazyLock<Notify> = LazyLock::new(Notify::new);
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -69,7 +74,9 @@ pub fn refresh_in_background() {
         .spawn(|| {
             let result = if probe() { AVAILABLE } else { MISSING };
             LAST_RESULT.store(result, Ordering::SeqCst);
+            CHECK_GENERATION.fetch_add(1, Ordering::SeqCst);
             CHECK_RUNNING.store(false, Ordering::SeqCst);
+            STATUS_NOTIFY.notify_waiters();
         });
     if spawned.is_err() {
         CHECK_RUNNING.store(false, Ordering::SeqCst);
@@ -83,4 +90,22 @@ pub fn status() -> FfmpegStatus {
         MISSING => FfmpegStatus::Missing,
         _ => FfmpegStatus::Unknown,
     }
+}
+
+/// Monotonic count of finished background checks, used by the TUI loop to
+/// detect when a re-check completes even if the status was already known.
+pub fn generation() -> u64 {
+    CHECK_GENERATION.load(Ordering::SeqCst)
+}
+
+/// Resolves once [`generation`] advances past `seen_generation`, registering
+/// before re-checking so a completion cannot slip between them.
+pub async fn wait_for_change(seen_generation: u64) {
+    let notified = STATUS_NOTIFY.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    if generation() != seen_generation {
+        return;
+    }
+    notified.await;
 }

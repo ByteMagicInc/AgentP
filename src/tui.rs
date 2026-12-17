@@ -3,13 +3,15 @@
 //! palette's own keys, its `Ctrl+V` paste included), and `apply_action`, which
 //! runs every `Action`; `Action::Paste` pastes through `insert_pasted`.
 
-use std::io::stdout;
-use std::time::Duration;
+use std::io::{self, stdout};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use crossterm::{
     ExecutableCommand,
-    event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
+    event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
 use ratatui::Terminal;
@@ -18,13 +20,13 @@ use tokio::sync::mpsc;
 
 use crate::app::{self, Action, App, KeyContext, Screen};
 use crate::podcast::{
-    self, download_selected_episodes, fetch_episode_list, fetch_feed_metadata,
-    get_last_podcast_name,
+    self, download_selected_episodes, download_selected_episodes_with_targets, fetch_feed,
+    fetch_feed_metadata, get_last_podcast_name,
 };
 use crate::ui;
 
 type LatestRx = mpsc::UnboundedReceiver<(String, (String, Option<String>))>;
-type EpisodesRx = mpsc::UnboundedReceiver<Result<Vec<podcast::EpisodeInfo>, String>>;
+type EpisodesRx = mpsc::UnboundedReceiver<(String, Result<podcast::FetchedFeed, String>)>;
 type DownloadRx = mpsc::UnboundedReceiver<podcast::DownloadEvent>;
 type FeedInfoRx = mpsc::UnboundedReceiver<Result<podcast::FeedMetadata, String>>;
 
@@ -189,6 +191,7 @@ fn dispatch_action(app: &mut App, action: Action, channels: &mut Channels) {
             }
         }
         Action::RefreshFeeds => {
+            app.feed_cache.clear();
             app.latest_episodes = vec![None; app.config.podcasts.len()];
             channels.latest = spawn_latest_fetches(app);
         }
@@ -227,18 +230,24 @@ fn dispatch_action(app: &mut App, action: Action, channels: &mut Channels) {
                 let feed_url = app.config.podcasts[idx].feed_url.clone();
                 app.enter_episode_select();
 
-                let (tx, rx) = mpsc::unbounded_channel();
-                channels.episodes = rx;
-                tokio::spawn(async move {
-                    match fetch_episode_list(&feed_url).await {
-                        Ok(eps) => {
-                            let _ = tx.send(Ok(eps));
-                        }
-                        Err(e) => {
-                            let _ = tx.send(Err(e.to_string()));
-                        }
-                    }
-                });
+                let cached = app
+                    .feed_cache
+                    .get(&feed_url)
+                    .filter(|(fetched_at, _)| fetched_at.elapsed() < app::FEED_CACHE_TTL)
+                    .map(|(_, feed)| feed.clone());
+
+                if let Some(cached) = cached {
+                    let (_tx, rx) = mpsc::unbounded_channel();
+                    channels.episodes = rx;
+                    app.set_fetched_feed(cached);
+                } else {
+                    let (tx, rx) = mpsc::unbounded_channel();
+                    channels.episodes = rx;
+                    tokio::spawn(async move {
+                        let result = fetch_feed(&feed_url, true).await.map_err(|e| e.to_string());
+                        let _ = tx.send((feed_url, result));
+                    });
+                }
             }
         }
         Action::EditSelectedPodcast => {
@@ -277,15 +286,28 @@ fn dispatch_action(app: &mut App, action: Action, channels: &mut Channels) {
                 let dir = app.config.download_dir_location.clone();
                 let podcast_idx = app.selected_podcast_index();
                 let p = app.config.podcasts[podcast_idx].clone();
+                let targets = app.episode_targets.clone();
                 app.start_download();
 
                 let (tx, rx) = mpsc::unbounded_channel();
                 channels.downloads = rx;
                 tokio::spawn(async move {
-                    if let Err(e) = download_selected_episodes(&dir, &p, indices, tx.clone()).await
-                    {
+                    let result = if targets.is_empty() {
+                        download_selected_episodes(&dir, &p, indices, tx.clone()).await
+                    } else {
+                        download_selected_episodes_with_targets(
+                            &dir,
+                            &p,
+                            targets,
+                            indices,
+                            tx.clone(),
+                        )
+                        .await
+                    };
+                    if let Err(e) = result {
                         let _ = tx.send(podcast::DownloadEvent::Error {
                             message: e.to_string(),
+                            active_index: None,
                         });
                         let _ = tx.send(podcast::DownloadEvent::Finished);
                     }
@@ -336,6 +358,7 @@ fn dispatch_action(app: &mut App, action: Action, channels: &mut Channels) {
         Action::EditorResetAll => app.podcast_editor_reset_all_defaults(),
         Action::EditorSave => {
             if app.podcast_editor_save().is_ok() {
+                app.feed_cache.clear();
                 channels.latest = spawn_latest_fetches(app);
             }
         }
@@ -347,6 +370,7 @@ fn dispatch_action(app: &mut App, action: Action, channels: &mut Channels) {
                 if app.podcast_editor.quit_pending {
                     app.should_quit = true;
                 } else {
+                    app.feed_cache.clear();
                     channels.latest = spawn_latest_fetches(app);
                 }
             }
@@ -415,6 +439,229 @@ fn dispatch_action(app: &mut App, action: Action, channels: &mut Channels) {
     }
 }
 
+/// Handle a single terminal key press, returning whether the UI should redraw.
+fn handle_key(app: &mut App, key: KeyEvent, channels: &mut Channels) -> bool {
+    if key.kind != KeyEventKind::Press {
+        return false;
+    }
+
+    if let Some(action) = app::resolve_global(app, &key) {
+        apply_action(app, action, channels);
+        return true;
+    }
+
+    if app.palette.open {
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('v') {
+            let mut pasted = String::new();
+            paste_from_clipboard(&mut pasted);
+            for c in pasted.chars() {
+                app.palette_type(c);
+            }
+            return true;
+        }
+        match key.code {
+            KeyCode::Esc => app.palette_close(),
+            KeyCode::Up | KeyCode::BackTab => app.palette_move_up(),
+            KeyCode::Down | KeyCode::Tab => app.palette_move_down(),
+            KeyCode::Backspace => app.palette_backspace(),
+            KeyCode::Enter => {
+                if let Some(action) = app.palette_execute() {
+                    app.palette_close();
+                    apply_action(app, action, channels);
+                }
+            }
+            KeyCode::Char(c) => app.palette_type(c),
+            _ => {}
+        }
+        return true;
+    }
+
+    if app.config_notice.take().is_some() {
+        if app.screen != Screen::PodcastList {
+            return true;
+        }
+        if let Ok((new_config, _)) = podcast::load_config() {
+            app.config = new_config;
+            app.feed_cache.clear();
+            app.latest_episodes = vec![None; app.config.podcasts.len()];
+            app.podcast_list_state = ratatui::widgets::ListState::default().with_selected(Some(0));
+            channels.latest = spawn_latest_fetches(app);
+        }
+        if key.code != KeyCode::Char('c') {
+            return true;
+        }
+    }
+
+    let context = app.key_context();
+    if context == KeyContext::EpisodeSelect
+        && !key.modifiers.contains(KeyModifiers::CONTROL)
+        && let KeyCode::Char(digit) = key.code
+        && digit.is_ascii_digit()
+    {
+        app.episode_jump_open(Some(digit));
+        return true;
+    }
+    if apply_list_jump(app, context, key.code) {
+        return true;
+    }
+    match app::resolve_context(app, &key) {
+        Some(action) => apply_action(app, action, channels),
+        None => type_into_buffer(app, context, key.code),
+    }
+    true
+}
+
+fn apply_latest_update(app: &mut App, feed_url: String, latest_episode: (String, Option<String>)) {
+    if let Some(index) = app
+        .config
+        .podcasts
+        .iter()
+        .position(|podcast| podcast.feed_url == feed_url)
+        && index < app.latest_episodes.len()
+    {
+        app.latest_episodes[index] = Some(latest_episode);
+    }
+}
+
+fn apply_episodes_update(
+    app: &mut App,
+    feed_url: String,
+    episode_result: Result<podcast::FetchedFeed, String>,
+) {
+    let awaiting_this_feed = app.screen == Screen::EpisodeSelect
+        && app.loading_episodes
+        && app
+            .config
+            .podcasts
+            .get(app.selected_podcast_index())
+            .is_some_and(|podcast| podcast.feed_url == feed_url);
+
+    match episode_result {
+        Ok(fetched) => {
+            app.feed_cache
+                .insert(feed_url, (Instant::now(), fetched.clone()));
+            if awaiting_this_feed {
+                app.set_fetched_feed(fetched);
+            }
+        }
+        Err(error) => {
+            if awaiting_this_feed {
+                app.set_episode_load_error(error);
+            }
+        }
+    }
+}
+
+fn apply_feed_info_update(app: &mut App, feed_result: Result<podcast::FeedMetadata, String>) {
+    if app.screen == Screen::AddPodcast && app.add_podcast.loading_feed_info {
+        match feed_result {
+            Ok(feed) => app.add_podcast_feed_loaded(feed.title, feed.author),
+            Err(error) => app.add_podcast_feed_failed(error),
+        }
+    }
+}
+
+/// Time until the current screen next needs an animation redraw, or `None`
+/// when the screen is completely static until an event arrives.
+fn animation_delay(app: &App) -> Option<Duration> {
+    let screen_delay = match app.screen {
+        Screen::PodcastList | Screen::About => {
+            Some(ui::banner_next_frame_delay(app.banner_started.elapsed()))
+        }
+        Screen::EpisodeSelect if app.loading_episodes => Some(Duration::from_millis(200)),
+        _ => None,
+    };
+    let palette_delay = app.palette.open.then_some(Duration::from_millis(250));
+    match (screen_delay, palette_delay) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+/// Drain every currently queued background update before drawing so bursts
+/// coalesce into a single frame.
+fn drain_pending(
+    app: &mut App,
+    channels: &mut Channels,
+    input_rx: &mut mpsc::UnboundedReceiver<io::Result<Event>>,
+) -> Result<bool> {
+    let mut dirty = false;
+
+    while let Ok((feed_url, latest_episode)) = channels.latest.try_recv() {
+        apply_latest_update(app, feed_url, latest_episode);
+        dirty = true;
+    }
+
+    while let Ok((feed_url, episode_result)) = channels.episodes.try_recv() {
+        apply_episodes_update(app, feed_url, episode_result);
+        dirty = true;
+    }
+
+    while let Ok(download_event) = channels.downloads.try_recv() {
+        app.handle_download_event(download_event);
+        dirty = true;
+    }
+
+    while let Ok(feed_result) = channels.feed_info.try_recv() {
+        apply_feed_info_update(app, feed_result);
+        dirty = true;
+    }
+
+    while let Ok(ev) = input_rx.try_recv() {
+        match ev? {
+            Event::Key(key) => {
+                if handle_key(app, key, channels) {
+                    dirty = true;
+                }
+            }
+            Event::Resize(_, _) => dirty = true,
+            _ => {}
+        }
+        if app.should_quit {
+            break;
+        }
+    }
+
+    Ok(dirty)
+}
+
+/// Spawn a dedicated terminal input thread so keypresses wake the async loop
+/// with zero polling delay while forwarding any terminal I/O error cleanly.
+fn spawn_input_reader(
+    stop: Arc<AtomicBool>,
+) -> (
+    mpsc::UnboundedReceiver<io::Result<Event>>,
+    std::thread::JoinHandle<()>,
+) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let handle = std::thread::Builder::new()
+        .name("tui-input".into())
+        .spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                match event::poll(Duration::from_millis(50)) {
+                    Ok(true) => match event::read() {
+                        Ok(ev) => {
+                            if tx.send(Ok(ev)).is_err() {
+                                break;
+                            }
+                        }
+                        Err(err) => {
+                            let _ = tx.send(Err(err));
+                            break;
+                        }
+                    },
+                    Ok(false) => {}
+                    Err(err) => {
+                        let _ = tx.send(Err(err));
+                        break;
+                    }
+                }
+            }
+        })
+        .expect("failed to spawn terminal input thread");
+    (rx, handle)
+}
+
 pub async fn run(config: podcast::Config, config_notice: Option<String>) -> Result<()> {
     let original_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |panic_info| {
@@ -442,114 +689,71 @@ pub async fn run(config: podcast::Config, config_notice: Option<String>) -> Resu
         feed_info: feed_info_rx,
     };
 
-    let result: Result<()> = (|| {
+    let stop_input = Arc::new(AtomicBool::new(false));
+    let (mut input_rx, input_handle) = spawn_input_reader(Arc::clone(&stop_input));
+
+    let result: Result<()> = async {
+        let mut dirty = true;
+        let mut seen_ffmpeg_gen = podcast::ffmpeg::generation();
         loop {
-            terminal.draw(|f| ui::draw(f, &mut app))?;
-
-            while let Ok((feed_url, latest_episode)) = channels.latest.try_recv() {
-                if let Some(index) = app
-                    .config
-                    .podcasts
-                    .iter()
-                    .position(|podcast| podcast.feed_url == feed_url)
-                    && index < app.latest_episodes.len()
-                {
-                    app.latest_episodes[index] = Some(latest_episode);
-                }
+            if dirty {
+                terminal.draw(|f| ui::draw(f, &mut app))?;
+                dirty = false;
             }
 
-            while let Ok(episode_result) = channels.episodes.try_recv() {
-                match episode_result {
-                    Ok(episodes) => app.set_episodes(episodes),
-                    Err(error) => app.set_episode_load_error(error),
-                }
+            if app.should_quit {
+                break;
             }
 
-            while let Ok(download_event) = channels.downloads.try_recv() {
-                app.handle_download_event(download_event);
-            }
+            let anim_delay = animation_delay(&app);
+            let watch_ffmpeg = editing_ffmpeg_settings(&app);
 
-            while let Ok(feed_result) = channels.feed_info.try_recv() {
-                if app.screen == Screen::AddPodcast && app.add_podcast.loading_feed_info {
-                    match feed_result {
-                        Ok(feed) => app.add_podcast_feed_loaded(feed.title, feed.author),
-                        Err(error) => app.add_podcast_feed_failed(error),
-                    }
-                }
-            }
-
-            if event::poll(Duration::from_millis(50))?
-                && let Event::Key(key) = event::read()?
-            {
-                if key.kind != KeyEventKind::Press {
-                    continue;
-                }
-
-                if let Some(action) = app::resolve_global(&app, &key) {
-                    apply_action(&mut app, action, &mut channels);
-                    continue;
-                }
-
-                if app.palette.open {
-                    if key.modifiers.contains(KeyModifiers::CONTROL)
-                        && key.code == KeyCode::Char('v')
-                    {
-                        let mut pasted = String::new();
-                        paste_from_clipboard(&mut pasted);
-                        for c in pasted.chars() {
-                            app.palette_type(c);
-                        }
-                        continue;
-                    }
-                    match key.code {
-                        KeyCode::Esc => app.palette_close(),
-                        KeyCode::Up | KeyCode::BackTab => app.palette_move_up(),
-                        KeyCode::Down | KeyCode::Tab => app.palette_move_down(),
-                        KeyCode::Backspace => app.palette_backspace(),
-                        KeyCode::Enter => {
-                            if let Some(action) = app.palette_execute() {
-                                app.palette_close();
-                                apply_action(&mut app, action, &mut channels);
+            tokio::select! {
+                ev = input_rx.recv() => {
+                    match ev {
+                        Some(Ok(Event::Key(key))) => {
+                            if handle_key(&mut app, key, &mut channels) {
+                                dirty = true;
                             }
                         }
-                        KeyCode::Char(c) => app.palette_type(c),
-                        _ => {}
+                        Some(Ok(Event::Resize(_, _))) => dirty = true,
+                        Some(Ok(_)) => {}
+                        Some(Err(err)) => return Err(err.into()),
+                        None => bail!("terminal input stream closed unexpectedly"),
                     }
-                    continue;
                 }
+                Some((feed_url, latest_episode)) = channels.latest.recv() => {
+                    apply_latest_update(&mut app, feed_url, latest_episode);
+                    dirty = true;
+                }
+                Some((feed_url, episode_result)) = channels.episodes.recv() => {
+                    apply_episodes_update(&mut app, feed_url, episode_result);
+                    dirty = true;
+                }
+                Some(download_event) = channels.downloads.recv() => {
+                    app.handle_download_event(download_event);
+                    dirty = true;
+                }
+                Some(feed_result) = channels.feed_info.recv() => {
+                    apply_feed_info_update(&mut app, feed_result);
+                    dirty = true;
+                }
+                _ = podcast::ffmpeg::wait_for_change(seen_ffmpeg_gen), if watch_ffmpeg => {
+                    seen_ffmpeg_gen = podcast::ffmpeg::generation();
+                    dirty = true;
+                }
+                _ = async {
+                    match anim_delay {
+                        Some(d) => tokio::time::sleep(d).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    dirty = true;
+                }
+            }
 
-                if app.config_notice.take().is_some() {
-                    if app.screen != Screen::PodcastList {
-                        continue;
-                    }
-                    if let Ok((new_config, _)) = podcast::load_config() {
-                        app.config = new_config;
-                        app.latest_episodes = vec![None; app.config.podcasts.len()];
-                        app.podcast_list_state =
-                            ratatui::widgets::ListState::default().with_selected(Some(0));
-                        channels.latest = spawn_latest_fetches(&app);
-                    }
-                    if key.code != KeyCode::Char('c') {
-                        continue;
-                    }
-                }
-
-                let context = app.key_context();
-                if context == KeyContext::EpisodeSelect
-                    && !key.modifiers.contains(KeyModifiers::CONTROL)
-                    && let KeyCode::Char(digit) = key.code
-                    && digit.is_ascii_digit()
-                {
-                    app.episode_jump_open(Some(digit));
-                    continue;
-                }
-                if apply_list_jump(&mut app, context, key.code) {
-                    continue;
-                }
-                match app::resolve_context(&app, &key) {
-                    Some(action) => apply_action(&mut app, action, &mut channels),
-                    None => type_into_buffer(&mut app, context, key.code),
-                }
+            if drain_pending(&mut app, &mut channels, &mut input_rx)? {
+                dirty = true;
             }
 
             if app.should_quit {
@@ -558,7 +762,11 @@ pub async fn run(config: podcast::Config, config_notice: Option<String>) -> Resu
         }
 
         Ok(())
-    })();
+    }
+    .await;
+
+    stop_input.store(true, Ordering::Relaxed);
+    let _ = input_handle.join();
 
     disable_raw_mode()?;
     stdout().execute(LeaveAlternateScreen)?;
@@ -622,5 +830,45 @@ mod tests {
         assert_eq!(context, KeyContext::WizardText);
         insert_pasted(&mut app, context, "https://example.com/\nfeed");
         assert_eq!(app.add_podcast.text_buffer, "https://example.com/feed");
+    }
+
+    #[test]
+    fn late_feed_response_caches_without_overwriting_another_podcasts_episodes() {
+        let mut app = app::test_app_one_podcast();
+        app.config.podcasts.push(podcast::Podcast {
+            name: "Pod2".into(),
+            feed_url: "http://example.com/2".into(),
+            ..podcast::Podcast::default()
+        });
+        app.podcast_list_state.select(Some(1));
+        app.enter_episode_select();
+        app.set_episodes(vec![EpisodeInfo {
+            title: "Pod2 Ep".into(),
+            feed_index: 1,
+            pub_date: None,
+            description: String::new(),
+        }]);
+
+        let stale_feed = podcast::FetchedFeed {
+            episodes: vec![EpisodeInfo {
+                title: "Pod1 Stale Ep".into(),
+                feed_index: 1,
+                pub_date: None,
+                description: String::new(),
+            }],
+            targets: vec![],
+        };
+        apply_episodes_update(&mut app, "http://example.com/1".into(), Ok(stale_feed));
+
+        assert_eq!(app.episodes.len(), 1);
+        assert_eq!(app.episodes[0].title, "Pod2 Ep");
+        assert!(app.feed_cache.contains_key("http://example.com/1"));
+
+        apply_episodes_update(
+            &mut app,
+            "http://example.com/1".into(),
+            Err("network error".into()),
+        );
+        assert!(app.episode_load_error.is_none());
     }
 }
