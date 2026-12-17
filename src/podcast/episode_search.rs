@@ -13,8 +13,48 @@
 //! `yesterday`, `30d`, `2w`, `6m`, `1y`) and bound the publish date.
 
 use chrono::{Datelike, Months, NaiveDate};
+use memchr::memmem;
 
-use super::{DISPLAY_DATE_FORMAT, EpisodeInfo};
+use super::EpisodeInfo;
+
+const SHORT_MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+const LOWER_FULL_MONTHS: [&str; 12] = [
+    "january",
+    "february",
+    "march",
+    "april",
+    "may",
+    "june",
+    "july",
+    "august",
+    "september",
+    "october",
+    "november",
+    "december",
+];
+
+/// Format a `NaiveDate` as `Sep 10, 2025` without runtime format-string parsing.
+pub fn format_display_date(date: NaiveDate) -> String {
+    let month = SHORT_MONTHS[date.month0() as usize];
+    format!("{month} {:02}, {:04}", date.day(), date.year())
+}
+
+/// Parse an RFC 2822 publish date into its feed-local `NaiveDate`.
+pub fn parse_pub_date(raw: Option<&str>) -> Option<NaiveDate> {
+    raw.and_then(|s| chrono::DateTime::parse_from_rfc2822(s).ok())
+        .map(|dt| dt.date_naive())
+}
+
+/// Format an optional RFC 2822 publish date as `Sep 10, 2025`, or empty if
+/// missing or unreadable.
+pub fn format_rfc2822_date(raw: Option<&str>) -> String {
+    parse_pub_date(raw)
+        .map(format_display_date)
+        .unwrap_or_default()
+}
 
 /// A stretch of the calendar named by a date term.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,35 +159,65 @@ pub fn parse_date_period(text: &str, allow_year: bool) -> Option<DatePeriod> {
     }
 }
 
-/// An episode's searchable text, lowercased once when the list loads.
+/// An episode's searchable text and pre-formatted display date, computed once
+/// when the list loads.
 #[derive(Clone, Debug)]
 pub struct SearchEntry {
     feed_index: usize,
     text: String,
     date: Option<NaiveDate>,
     date_text: String,
+    display_date: String,
 }
 
 impl SearchEntry {
     pub fn new(episode: &EpisodeInfo) -> Self {
-        let text = format!("{}\n{}", episode.title, episode.description).to_lowercase();
-        let parsed = episode
-            .pub_date
-            .as_deref()
-            .and_then(|raw| chrono::DateTime::parse_from_rfc2822(raw).ok());
-        let date_text = match (&parsed, episode.pub_date.as_deref()) {
-            (Some(date), _) => {
-                format!("{} {}", date.format(DISPLAY_DATE_FORMAT), date.format("%B")).to_lowercase()
+        let mut text = String::with_capacity(episode.title.len() + episode.description.len() + 1);
+        append_lowercased(&mut text, &episode.title);
+        text.push('\n');
+        append_lowercased(&mut text, &episode.description);
+
+        let date = parse_pub_date(episode.pub_date.as_deref());
+        let (display_date, date_text) = match (date, episode.pub_date.as_deref()) {
+            (Some(d), _) => {
+                let short = SHORT_MONTHS[d.month0() as usize];
+                let searchable = format!(
+                    "{} {:02}, {:04} {}",
+                    short.to_ascii_lowercase(),
+                    d.day(),
+                    d.year(),
+                    LOWER_FULL_MONTHS[d.month0() as usize]
+                );
+                (format_display_date(d), searchable)
             }
-            (None, Some(raw)) => raw.to_lowercase(),
-            (None, None) => String::new(),
+            (None, Some(raw)) => (String::new(), raw.to_lowercase()),
+            (None, None) => (String::new(), String::new()),
         };
         SearchEntry {
             feed_index: episode.feed_index,
             text,
-            date: parsed.map(|date| date.date_naive()),
+            date,
             date_text,
+            display_date,
         }
+    }
+
+    /// Pre-formatted publish date (`Sep 10, 2025`) or empty when missing/unparsable.
+    pub fn display_date(&self) -> &str {
+        &self.display_date
+    }
+}
+
+/// Append `s` lowercased into `out`, using a tight ASCII fast path when `s` is
+/// pure ASCII and `str::to_lowercase` otherwise so context-sensitive Unicode
+/// mappings such as Greek final sigma stay exact.
+fn append_lowercased(out: &mut String, s: &str) {
+    if s.is_ascii() {
+        let start = out.len();
+        out.push_str(s);
+        out[start..].make_ascii_lowercase();
+    } else {
+        out.push_str(&s.to_lowercase());
     }
 }
 
@@ -155,24 +225,44 @@ impl SearchEntry {
 #[derive(Clone, Debug)]
 enum Matcher {
     /// A word or a quoted phrase, found anywhere in the title, the description
-    /// or the shown date.
-    Text(String),
+    /// or the shown date, using SIMD-accelerated byte substring search.
+    Text {
+        finder: memmem::Finder<'static>,
+        pattern: String,
+    },
     /// A date, month or month-and-day, matched by calendar date and also as
     /// literal text: in the title and description, or in the feed's own date
     /// text when AgentP could not read that date. `9/11` must still find a
     /// title that says it, so keep both paths.
-    Date { period: DatePeriod, literal: String },
+    Date {
+        period: DatePeriod,
+        finder: memmem::Finder<'static>,
+    },
     /// `#500` or `#100-120`: the episode number, inclusive.
     Number { low: usize, high: usize },
 }
 
 impl Matcher {
+    fn cost_rank(&self) -> u8 {
+        match self {
+            Matcher::Number { .. } => 0,
+            Matcher::Date { .. } => 1,
+            Matcher::Text { .. } => 2,
+        }
+    }
+
     fn matches(&self, entry: &SearchEntry) -> bool {
         match self {
-            Matcher::Text(text) => entry.text.contains(text) || entry.date_text.contains(text),
-            Matcher::Date { period, literal } => match entry.date {
-                Some(date) => period.contains(date) || entry.text.contains(literal),
-                None => entry.text.contains(literal) || entry.date_text.contains(literal),
+            Matcher::Text { finder, .. } => {
+                finder.find(entry.text.as_bytes()).is_some()
+                    || finder.find(entry.date_text.as_bytes()).is_some()
+            }
+            Matcher::Date { period, finder } => match entry.date {
+                Some(date) => period.contains(date) || finder.find(entry.text.as_bytes()).is_some(),
+                None => {
+                    finder.find(entry.text.as_bytes()).is_some()
+                        || finder.find(entry.date_text.as_bytes()).is_some()
+                }
             },
             Matcher::Number { low, high } => (*low..=*high).contains(&entry.feed_index),
         }
@@ -303,7 +393,10 @@ impl EpisodeQuery {
         for token in tokenize(query) {
             let lower = token.text.to_lowercase();
             let matcher = if token.quoted {
-                Matcher::Text(lower)
+                Matcher::Text {
+                    finder: memmem::Finder::new(lower.as_bytes()).into_owned(),
+                    pattern: lower,
+                }
             } else if let Some((prefix, bound, value)) =
                 BOUNDS.iter().find_map(|&(prefix, bound)| {
                     lower
@@ -324,19 +417,23 @@ impl EpisodeQuery {
             } else if let Some(period) = parse_date_period(&lower, false) {
                 Matcher::Date {
                     period,
-                    literal: lower,
+                    finder: memmem::Finder::new(lower.as_bytes()).into_owned(),
                 }
             } else {
-                Matcher::Text(lower)
+                Matcher::Text {
+                    finder: memmem::Finder::new(lower.as_bytes()).into_owned(),
+                    pattern: lower,
+                }
             };
-            if let (Matcher::Text(text), false) = (&matcher, token.excluded) {
-                parsed.highlights.push(text.clone());
+            if let (Matcher::Text { pattern, .. }, false) = (&matcher, token.excluded) {
+                parsed.highlights.push(pattern.clone());
             }
             parsed.terms.push(Term {
                 matcher,
                 excluded: token.excluded,
             });
         }
+        parsed.terms.sort_by_key(|term| term.matcher.cost_rank());
         parsed
     }
 
@@ -388,19 +485,52 @@ impl EpisodeQuery {
     }
 
     pub fn matches(&self, entry: &SearchEntry) -> bool {
-        if self.has_range() {
-            let Some(date) = entry.date else {
-                return false;
-            };
-            if self.earliest.is_some_and(|earliest| date < earliest)
-                || self.latest.is_some_and(|latest| date > latest)
-            {
-                return false;
-            }
+        if !self.date_in_range(entry.date) {
+            return false;
         }
         self.terms
             .iter()
             .all(|term| term.matcher.matches(entry) != term.excluded)
+    }
+
+    /// Match a single `EpisodeInfo` directly without allocating or lowercasing
+    /// its description when cheap date-range or episode-number filters already
+    /// reject it. Ideal for one-shot CLI `--search`.
+    pub fn matches_episode(&self, episode: &EpisodeInfo) -> bool {
+        for term in &self.terms {
+            if let Matcher::Number { low, high } = term.matcher {
+                if (low..=high).contains(&episode.feed_index) == term.excluded {
+                    return false;
+                }
+            } else {
+                break;
+            }
+        }
+        if self.has_range() {
+            let date = parse_pub_date(episode.pub_date.as_deref());
+            if !self.date_in_range(date) {
+                return false;
+            }
+        }
+        if self
+            .terms
+            .iter()
+            .all(|term| matches!(term.matcher, Matcher::Number { .. }))
+        {
+            return true;
+        }
+        self.matches(&SearchEntry::new(episode))
+    }
+
+    fn date_in_range(&self, date: Option<NaiveDate>) -> bool {
+        if !self.has_range() {
+            return true;
+        }
+        let Some(date) = date else {
+            return false;
+        };
+        !self.earliest.is_some_and(|earliest| date < earliest)
+            && !self.latest.is_some_and(|latest| date > latest)
     }
 }
 
@@ -707,5 +837,57 @@ mod tests {
     fn only_included_words_and_phrases_are_highlighted() {
         let parsed = EpisodeQuery::parse("Copilot \"GitHub App\" -intro 11/2026 #500 since:2025");
         assert_eq!(parsed.highlights(), ["copilot", "github app"]);
+    }
+
+    #[test]
+    fn matches_episode_agrees_with_search_entry_for_all_query_forms() {
+        let episodes = vec![
+            EpisodeInfo {
+                title: "GitHub Copilot deep dive".into(),
+                feed_index: 548,
+                pub_date: Some(NOV_2.into()),
+                description: "Notes about Rust tooling".into(),
+            },
+            EpisodeInfo {
+                title: "GitHub Copilot intro".into(),
+                feed_index: 300,
+                pub_date: Some(JAN_2.into()),
+                description: "Getting started".into(),
+            },
+            EpisodeInfo {
+                title: "Undated episode".into(),
+                feed_index: 100,
+                pub_date: None,
+                description: "No publish date".into(),
+            },
+        ];
+        for raw in [
+            "copilot",
+            "\"github copilot\" -intro",
+            "#500-600",
+            "-#300",
+            "since:30d",
+            "since:30d #500-600 copilot",
+            "rust",
+            "11/2/2026",
+            "before:2026-06 -intro",
+        ] {
+            let query = EpisodeQuery::parse_at(raw, today());
+            for ep in &episodes {
+                assert_eq!(
+                    query.matches_episode(ep),
+                    query.matches(&SearchEntry::new(ep)),
+                    "mismatch for query {raw:?} on {:?}",
+                    ep.title
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn uppercase_greek_final_sigma_matches_case_insensitively() {
+        let ep = entry("ΛΟΓΟΣ", JAN_2);
+        assert!(matches("ΛΟΓΟΣ", &ep));
+        assert!(matches("λογος", &ep));
     }
 }

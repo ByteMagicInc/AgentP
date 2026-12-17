@@ -6,6 +6,24 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- AgentP reuses HTTP connections and accepts gzip, Brotli, and deflate compression. It parses RSS feeds as they arrive. Latest-episode checks stop after the first item, and metadata checks stop once AgentP finds both the channel title and an `<itunes:author>` or reaches the end of the channel.
+- AgentP downloads up to 6 episodes at once and streams audio to disk. It can update MP3 ID3 tags as it writes the file.
+- AgentP runs up to 12 ffmpeg jobs in parallel, leaving at least one CPU core free when possible. Each job applies tag and artwork settings as it re-encodes the audio.
+- Downloads reuse the feed already loaded for episode selection. The TUI caches episode lists for 5 minutes. Press `r` on the podcast list to refresh them sooner.
+- Episode search checks numbers and dates before text, prepares substring matchers once per query, and reuses formatted dates.
+- The TUI waits for input, background events, or animation frames between redraws.
+
+### Fixed
+
+- AgentP rejects non-2xx audio responses so it no longer saves error pages as episodes. It retries HTTP 429 and 503 responses up to twice.
+- Temporary files now use short, unique names such as `.agentp-<pid>-<n>.dl.part` and `.agentp-<pid>-<n>.mp3.part`. Long titles and titles with multibyte characters no longer make temporary filenames too long. AgentP removes these files when you cancel.
+- ffmpeg removes chapter markers when both `overwrite_tags` and `remove_existing_tags` are on.
+- AgentP reads RSS 1.0 (RDF) feeds with items after `</channel>`.
+- Case-insensitive episode searches match Greek final sigma.
+- The TUI ignores late feed responses after you switch podcasts.
+
 ## [0.5.0] - 2026-12-16
 
 ### Added

@@ -1,201 +1,447 @@
-//! Episode downloading with optional MP3 conversion, audio effects and tagging.
+//! Episode downloading with concurrent pipelined transfers, streaming disk I/O,
+//! single-pass ID3 tagging, and parallel `ffmpeg` re-encoding.
 
+use std::collections::HashMap;
 use std::fs;
-use std::fs::File;
-use std::io::{self, copy};
+use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::Result;
 use id3::{Error, ErrorKind, Tag, TagLike};
 use reqwest::Url;
-use tokio::io::AsyncReadExt;
-use tokio::sync::mpsc;
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufWriter};
+use tokio::sync::{Mutex, Semaphore, mpsc};
+use tokio::task::JoinSet;
 
 use super::data::{AudioEffects, DownloadEvent, Podcast};
+use super::rss_feed::{DownloadTarget, fetch_feed, resolve_targets_for_indices};
 
-/// Download selected episodes by feed index, writing files, optionally re-encoding them
-/// with `ffmpeg` to MP3 or with audio effects, and optionally applying tags.
+/// Maximum simultaneous HTTP audio downloads in one batch.
+const MAX_CONCURRENT_DOWNLOADS: usize = 6;
+
+/// Write buffer size for streaming audio chunks to disk.
+const FILE_WRITE_BUFFER: usize = 256 * 1024;
+
+/// Largest leading ID3v2 tag buffered in memory for single-pass streaming
+/// sniffing and inline tagging; larger tags fall back to file-backed sniffing.
+const MAX_INLINE_ID3_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum concurrent `ffmpeg` re-encode processes, leaving at least one core
+/// free for the OS and concurrent network I/O because `libmp3lame` and the
+/// audio filters run single-threaded per process.
+fn max_concurrent_reencodes() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get().saturating_sub(1))
+        .unwrap_or(3)
+        .clamp(1, 12)
+}
+
+/// Retry cap for transient HTTP 429 / 503 responses on audio downloads.
+const MAX_TRANSIENT_RETRIES: usize = 2;
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(10);
+
+/// Removes a `.part` temporary file on drop unless disarmed after a successful
+/// rename, preventing orphaned partial files when a batch is cancelled.
+struct TempFileGuard(Option<PathBuf>);
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// Short, process-unique temp file path that never exceeds OS filename limits
+/// regardless of how long or non-ASCII the episode title is.
+fn short_temp_path(dir: &Path, task_idx: usize, kind: &str) -> PathBuf {
+    dir.join(format!(
+        ".agentp-{}-{}.{}.part",
+        std::process::id(),
+        task_idx,
+        kind
+    ))
+}
+
+/// Download selected episodes by feed index, fetching the feed once without
+/// parsing descriptions, then downloading, re-encoding and tagging concurrently.
 pub async fn download_selected_episodes(
     main_path: &str,
     podcast: &Podcast,
     feed_indices: Vec<usize>,
     tx: mpsc::UnboundedSender<DownloadEvent>,
 ) -> Result<()> {
-    let content = super::http::client()
-        .get(&podcast.feed_url)
-        .send()
-        .await?
-        .bytes()
-        .await?;
-    let channel = rss::Channel::read_from(&content[..])?;
-    let length = channel.items.len();
+    let fetched = fetch_feed(&podcast.feed_url, false).await?;
+    download_selected_episodes_with_targets(main_path, podcast, fetched.targets, feed_indices, tx)
+        .await
+}
 
-    let channel_path = Path::new(main_path).join(podcast.effective_album_name());
+/// Download selected episodes using already-parsed feed targets so callers that
+/// just loaded the feed (such as the TUI episode list or CLI `--latest`) never
+/// fetch or parse the RSS feed a second time.
+pub async fn download_selected_episodes_with_targets(
+    main_path: &str,
+    podcast: &Podcast,
+    targets: Vec<DownloadTarget>,
+    feed_indices: Vec<usize>,
+    tx: mpsc::UnboundedSender<DownloadEvent>,
+) -> Result<()> {
+    let length = targets.len();
+    let channel_path = Arc::new(Path::new(main_path).join(podcast.effective_album_name()));
 
     if !channel_path.is_dir() {
-        fs::create_dir_all(&channel_path)?;
+        tokio::fs::create_dir_all(channel_path.as_ref()).await?;
     }
 
-    let total = feed_indices.len();
-    let mut ffmpeg_missing = false;
+    let resolved = resolve_targets_for_indices(&targets, &feed_indices);
+    let total = resolved.len();
+    let download_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_DOWNLOADS));
+    let reencode_sem = Arc::new(Semaphore::new(max_concurrent_reencodes()));
+    let ffmpeg_missing = Arc::new(AtomicBool::new(false));
+    let path_locks = Arc::new(PathLocks::default());
+    let podcast = Arc::new(podcast.clone());
+    let mut join_set = JoinSet::new();
 
-    for (idx, feed_index) in feed_indices.iter().enumerate() {
-        if *feed_index == 0 || *feed_index > length {
+    for (idx, (feed_index, maybe_target)) in resolved.into_iter().enumerate() {
+        let Some(target) = maybe_target else {
             let _ = tx.send(DownloadEvent::Error {
                 message: format!(
                     "Episode index {} is out of range (feed has {} episodes) — skipping",
                     feed_index, length
                 ),
+                active_index: None,
             });
             continue;
-        }
-        let rss_idx = length - feed_index;
-        let item = &channel.items[rss_idx];
-        let enclosure = match item.enclosure.as_ref() {
-            Some(enc) => enc,
-            None => {
-                let _ = tx.send(DownloadEvent::Error {
-                    message: format!(
-                        "Episode at index {} has no enclosure (download URL) — skipping",
-                        feed_index
-                    ),
-                });
-                continue;
-            }
         };
-        let episode_url = &enclosure.url;
-        let episode_title = match item.title.as_ref() {
-            Some(t) => t.clone(),
-            None => {
-                let _ = tx.send(DownloadEvent::Error {
-                    message: format!("Episode at index {} has no title — skipping", feed_index),
-                });
-                continue;
-            }
+        let Some(episode_url) = target.enclosure_url else {
+            let _ = tx.send(DownloadEvent::Error {
+                message: format!(
+                    "Episode at index {} has no enclosure (download URL) — skipping",
+                    feed_index
+                ),
+                active_index: None,
+            });
+            continue;
+        };
+        let Some(episode_title) = target.title else {
+            let _ = tx.send(DownloadEvent::Error {
+                message: format!("Episode at index {} has no title — skipping", feed_index),
+                active_index: None,
+            });
+            continue;
         };
 
-        let _ = tx.send(DownloadEvent::Started {
-            episode_name: episode_title.clone(),
-            index: idx + 1,
+        let ctx = EpisodeTask {
+            idx,
             total,
-        });
-
-        let url = match Url::parse(episode_url) {
-            Ok(u) => u,
-            Err(e) => {
-                let _ = tx.send(DownloadEvent::Error {
-                    message: format!("Invalid URL for episode {} — skipping: {}", feed_index, e),
-                });
-                continue;
-            }
+            feed_index,
+            episode_title,
+            episode_url,
+            channel_path: Arc::clone(&channel_path),
+            podcast: Arc::clone(&podcast),
+            tx: tx.clone(),
+            download_sem: Arc::clone(&download_sem),
+            reencode_sem: Arc::clone(&reencode_sem),
+            ffmpeg_missing: Arc::clone(&ffmpeg_missing),
+            path_locks: Arc::clone(&path_locks),
         };
-        let mut request = super::http::client().get(url.as_ref());
+        join_set.spawn(async move {
+            process_episode(ctx).await;
+        });
+    }
+
+    while let Some(res) = join_set.join_next().await {
+        if let Err(err) = res {
+            let _ = tx.send(DownloadEvent::Error {
+                message: format!("Episode download task failed unexpectedly: {err}"),
+                active_index: None,
+            });
+        }
+    }
+
+    let _ = tx.send(DownloadEvent::Finished);
+    Ok(())
+}
+
+/// Per-destination mutex table so two concurrent episodes resolving to the
+/// same path (including case-insensitive matches and re-encode targets) never
+/// race on rename or `ffmpeg` input access, while distinct paths run in parallel.
+#[derive(Default)]
+struct PathLocks {
+    inner: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+}
+
+impl PathLocks {
+    fn key(path: &Path) -> String {
+        path.to_string_lossy().to_ascii_lowercase()
+    }
+
+    async fn lock(&self, path: &Path) -> tokio::sync::OwnedMutexGuard<()> {
+        let key = Self::key(path);
+        let mutex = {
+            let mut map = self.inner.lock().await;
+            Arc::clone(map.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))))
+        };
+        mutex.lock_owned().await
+    }
+
+    /// Lock a second destination path when it differs (case-insensitively) from
+    /// an already-locked source path. Callers acquire both in lexicographic key
+    /// order after dropping any single-path guard so locks cannot deadlock.
+    async fn lock_ordered(&self, a: &Path, b: &Path) -> Vec<tokio::sync::OwnedMutexGuard<()>> {
+        let ka = Self::key(a);
+        let kb = Self::key(b);
+        let keys = if ka == kb {
+            vec![ka]
+        } else if ka < kb {
+            vec![ka, kb]
+        } else {
+            vec![kb, ka]
+        };
+        let mutexes: Vec<Arc<Mutex<()>>> = {
+            let mut map = self.inner.lock().await;
+            keys.into_iter()
+                .map(|k| Arc::clone(map.entry(k).or_insert_with(|| Arc::new(Mutex::new(())))))
+                .collect()
+        };
+        let mut guards = Vec::with_capacity(mutexes.len());
+        for m in mutexes {
+            guards.push(m.lock_owned().await);
+        }
+        guards
+    }
+}
+
+struct EpisodeTask {
+    idx: usize,
+    total: usize,
+    feed_index: usize,
+    episode_title: String,
+    episode_url: String,
+    channel_path: Arc<PathBuf>,
+    podcast: Arc<Podcast>,
+    tx: mpsc::UnboundedSender<DownloadEvent>,
+    download_sem: Arc<Semaphore>,
+    reencode_sem: Arc<Semaphore>,
+    ffmpeg_missing: Arc<AtomicBool>,
+    path_locks: Arc<PathLocks>,
+}
+
+/// Outcome of streaming one audio HTTP response to disk.
+struct StreamedEpisode {
+    path: PathBuf,
+    container: AudioContainer,
+    already_tagged: bool,
+    _path_guard: tokio::sync::OwnedMutexGuard<()>,
+}
+
+/// Parse a `Retry-After` header in seconds, clamped to [`MAX_RETRY_AFTER`].
+fn retry_delay(response: &reqwest::Response, attempt: usize) -> Duration {
+    if let Some(raw) = response
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        && let Ok(secs) = raw.trim().parse::<u64>()
+    {
+        return Duration::from_secs(secs).min(MAX_RETRY_AFTER);
+    }
+    Duration::from_secs((attempt as u64 + 1).min(4))
+}
+
+/// Download, optionally re-encode, and tag a single episode. Holds a download
+/// permit only during the HTTP transfer and releases it before re-encoding or
+/// fallback tagging so network I/O overlaps with CPU work.
+async fn process_episode(task: EpisodeTask) {
+    let EpisodeTask {
+        idx,
+        total,
+        feed_index,
+        episode_title,
+        episode_url,
+        channel_path,
+        podcast,
+        tx,
+        download_sem,
+        reencode_sem,
+        ffmpeg_missing,
+        path_locks,
+    } = task;
+    let batch_index = idx + 1;
+
+    let Ok(download_permit) = download_sem.acquire_owned().await else {
+        return;
+    };
+
+    let _ = tx.send(DownloadEvent::Started {
+        episode_name: episode_title.clone(),
+        index: batch_index,
+        total,
+    });
+
+    let url = match Url::parse(&episode_url) {
+        Ok(u) => u,
+        Err(e) => {
+            let _ = tx.send(DownloadEvent::Error {
+                message: format!("Invalid URL for episode {} — skipping: {}", feed_index, e),
+                active_index: Some(batch_index),
+            });
+            return;
+        }
+    };
+
+    let mut attempt = 0usize;
+    let response = loop {
+        let mut request = super::http::client()
+            .get(url.as_ref())
+            .header(reqwest::header::ACCEPT_ENCODING, "identity");
         if !podcast.user_agent.is_empty() {
             request = request.header(reqwest::header::USER_AGENT, &podcast.user_agent);
         }
-        let response = match request.send().await {
-            Ok(r) => r,
+        match request.send().await {
+            Ok(r) => {
+                let status = r.status();
+                if matches!(
+                    status,
+                    reqwest::StatusCode::TOO_MANY_REQUESTS
+                        | reqwest::StatusCode::SERVICE_UNAVAILABLE
+                ) && attempt < MAX_TRANSIENT_RETRIES
+                {
+                    let delay = retry_delay(&r, attempt);
+                    drop(r);
+                    tokio::time::sleep(delay).await;
+                    attempt += 1;
+                    continue;
+                }
+                break r;
+            }
             Err(e) => {
                 let _ = tx.send(DownloadEvent::Error {
                     message: format!(
                         "Failed to download episode {} — skipping: {}",
                         feed_index, e
                     ),
+                    active_index: Some(batch_index),
                 });
-                continue;
-            }
-        };
-
-        let content_type = response
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_string();
-
-        let final_url = response.url().clone();
-
-        if content_type.starts_with("text/") {
-            let blocking_domain = response.url().host_str().unwrap_or("unknown").to_string();
-            let _ = tx.send(DownloadEvent::Error {
-                message: format!(
-                    "While downloading Episode {} — {}",
-                    feed_index,
-                    super::http::filter_block_message(&blocking_domain, url.as_str())
-                ),
-            });
-            continue;
-        }
-
-        let content = match response.bytes().await {
-            Ok(b) => b,
-            Err(e) => {
-                let _ = tx.send(DownloadEvent::Error {
-                    message: format!(
-                        "Failed to read response for episode {} — skipping: {}",
-                        feed_index, e
-                    ),
-                });
-                continue;
-            }
-        };
-
-        let container = AudioContainer::sniff(&content);
-        let file_name = download_file_name(
-            podcast.overwrite_file_name,
-            &episode_title,
-            &url,
-            &final_url,
-            container,
-        );
-
-        let episode_add = channel_path.join(&file_name);
-
-        match File::create(&episode_add) {
-            Ok(mut file) => {
-                if let Err(e) = copy(&mut content.as_ref(), &mut file) {
-                    let _ = tx.send(DownloadEvent::Error {
-                        message: format!(
-                            "Failed to write episode {} — skipping: {}",
-                            feed_index, e
-                        ),
-                    });
-                    continue;
-                }
-            }
-            Err(e) => {
-                let _ = tx.send(DownloadEvent::Error {
-                    message: format!(
-                        "Failed to create file for episode {} — skipping: {}",
-                        feed_index, e
-                    ),
-                });
-                continue;
+                return;
             }
         }
+    };
 
-        let _ = tx.send(DownloadEvent::Completed {
-            episode_name: episode_title.clone(),
+    let status = response.status();
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+
+    let final_url = response.url().clone();
+
+    if content_type.starts_with("text/") {
+        let blocking_domain = response.url().host_str().unwrap_or("unknown").to_string();
+        let _ = tx.send(DownloadEvent::Error {
+            message: format!(
+                "While downloading Episode {} — {}",
+                feed_index,
+                super::http::filter_block_message(&blocking_domain, url.as_str())
+            ),
+            active_index: Some(batch_index),
         });
+        return;
+    }
 
-        let mut container = container;
-        let mut episode_add = episode_add;
-        if podcast.uses_ffmpeg() && container == AudioContainer::Unknown {
-            let _ = tx.send(DownloadEvent::Warning {
-                message: unrecognised_format_message(podcast, *feed_index),
+    if !status.is_success() {
+        let _ = tx.send(DownloadEvent::Error {
+            message: format!(
+                "Failed to download episode {} — server returned HTTP {}",
+                feed_index, status
+            ),
+            active_index: Some(batch_index),
+        });
+        return;
+    }
+
+    let streamed = match stream_response_to_disk(
+        response,
+        &url,
+        &final_url,
+        &channel_path,
+        &podcast,
+        feed_index,
+        &episode_title,
+        idx,
+        &path_locks,
+    )
+    .await
+    {
+        Ok(streamed) => streamed,
+        Err(message) => {
+            let _ = tx.send(DownloadEvent::Error {
+                message,
+                active_index: Some(batch_index),
             });
-            continue;
+            return;
         }
-        let mut speed_mark = None;
-        if !ffmpeg_missing && let Some(reencode) = Reencode::plan(podcast, container) {
+    };
+
+    drop(download_permit);
+
+    let _ = tx.send(DownloadEvent::Completed {
+        episode_name: episode_title.clone(),
+        index: batch_index,
+    });
+
+    if streamed.already_tagged {
+        let _ = tx.send(DownloadEvent::Tagged {
+            episode_name: episode_title,
+            index: batch_index,
+        });
+        return;
+    }
+
+    let mut container = streamed.container;
+    let mut episode_add = streamed.path;
+    let mut path_guard = Some(streamed._path_guard);
+    if podcast.uses_ffmpeg() && container == AudioContainer::Unknown {
+        let _ = tx.send(DownloadEvent::Warning {
+            message: unrecognised_format_message(&podcast, feed_index),
+        });
+        return;
+    }
+
+    let mut speed_mark = None;
+    let mut tagged_inline = false;
+    if !ffmpeg_missing.load(Ordering::Relaxed)
+        && let Some(reencode) = Reencode::plan(&podcast, container)
+    {
+        drop(path_guard.take());
+        if let Ok(_reencode_permit) = reencode_sem.acquire_owned().await
+            && !ffmpeg_missing.load(Ordering::Relaxed)
+        {
             let mark = reencode.speed_mark().filter(|_| podcast.mark_speed);
             let target = reencoded_path(&episode_add, mark.as_deref());
+            let _pair_guards = path_locks.lock_ordered(&episode_add, &target).await;
+            let title = tag_title(&podcast, feed_index, &episode_title, mark.as_deref());
+            let tag_args = FfmpegTagArgs::from_podcast(&podcast, &title);
             let _ = tx.send(DownloadEvent::Reencoding {
                 episode_name: episode_title.clone(),
+                index: batch_index,
             });
-            match convert_to_mp3(&episode_add, &target, reencode).await {
+            match convert_to_mp3(&episode_add, &target, reencode, &tag_args, idx).await {
                 Conversion::Converted { leftover } => {
                     if let Some(reason) = leftover {
                         let _ = tx.send(DownloadEvent::Warning {
@@ -210,81 +456,379 @@ pub async fn download_selected_episodes(
                     episode_add = target;
                     container = AudioContainer::Mp3;
                     speed_mark = mark;
+                    tagged_inline = podcast.overwrite_tags || podcast.remove_images;
                     let _ = tx.send(DownloadEvent::Converted {
                         episode_name: episode_title.clone(),
+                        index: batch_index,
                         effects: reencode.effects,
                     });
                 }
                 Conversion::FfmpegMissing => {
-                    ffmpeg_missing = true;
-                    let _ = tx.send(DownloadEvent::Warning {
-                        message: ffmpeg_missing_message(podcast),
+                    let _ = tx.send(DownloadEvent::ReencodeEnded {
+                        episode_name: episode_title.clone(),
+                        index: batch_index,
                     });
+                    if !ffmpeg_missing.swap(true, Ordering::SeqCst) {
+                        let _ = tx.send(DownloadEvent::Warning {
+                            message: ffmpeg_missing_message(&podcast),
+                        });
+                    }
                 }
                 Conversion::Failed(reason) => {
+                    let _ = tx.send(DownloadEvent::ReencodeEnded {
+                        episode_name: episode_title.clone(),
+                        index: batch_index,
+                    });
                     let _ = tx.send(DownloadEvent::Warning {
                         message: format!(
                             "Could not {} — kept the original file: {}",
-                            reencode.describe(*feed_index),
+                            reencode.describe(feed_index),
                             reason
                         ),
                     });
                 }
             }
         }
+    }
 
-        if !podcast.overwrite_tags && !podcast.remove_images {
-            continue;
+    if tagged_inline {
+        let _ = tx.send(DownloadEvent::Tagged {
+            episode_name: episode_title,
+            index: batch_index,
+        });
+        return;
+    }
+
+    if !podcast.overwrite_tags && !podcast.remove_images {
+        return;
+    }
+
+    let _tag_guard = if path_guard.is_none() {
+        Some(path_locks.lock(&episode_add).await)
+    } else {
+        None
+    };
+
+    let title = tag_title(&podcast, feed_index, &episode_title, speed_mark.as_deref());
+    let tagged = match container {
+        AudioContainer::Mp3 => {
+            let path = episode_add.clone();
+            let podcast = Arc::clone(&podcast);
+            tokio::task::spawn_blocking(move || write_id3_tags(&path, &podcast, &title))
+                .await
+                .unwrap_or_else(|e| Err(anyhow::anyhow!(e)))
         }
+        AudioContainer::Mpeg4 => {
+            let path = episode_add.clone();
+            let podcast = Arc::clone(&podcast);
+            tokio::task::spawn_blocking(move || write_mp4_tags(&path, &podcast, &title))
+                .await
+                .unwrap_or_else(|e| Err(anyhow::anyhow!(e)))
+        }
+        AudioContainer::Adts | AudioContainer::Ogg | AudioContainer::Flac | AudioContainer::Wav => {
+            let _ = tx.send(DownloadEvent::Warning {
+                message: format!(
+                    "Episode {} is {} audio, which AgentP does not tag — saved without tagging",
+                    feed_index,
+                    container.label()
+                ),
+            });
+            return;
+        }
+        AudioContainer::Unknown => {
+            let _ = tx.send(DownloadEvent::Warning {
+                message: format!(
+                    "Episode {} is not MP3 or MP4 audio — saved without tagging",
+                    feed_index
+                ),
+            });
+            return;
+        }
+    };
 
-        let title = tag_title(podcast, *feed_index, &episode_title, speed_mark.as_deref());
-        let tagged = match container {
-            AudioContainer::Mp3 => write_id3_tags(&episode_add, podcast, &title),
-            AudioContainer::Mpeg4 => write_mp4_tags(&episode_add, podcast, &title),
-            AudioContainer::Adts
-            | AudioContainer::Ogg
-            | AudioContainer::Flac
-            | AudioContainer::Wav => {
-                let _ = tx.send(DownloadEvent::Warning {
-                    message: format!(
-                        "Episode {} is {} audio, which AgentP does not tag — saved without tagging",
-                        feed_index,
-                        container.label()
-                    ),
-                });
-                continue;
-            }
-            AudioContainer::Unknown => {
-                let _ = tx.send(DownloadEvent::Warning {
-                    message: format!(
-                        "Episode {} is not MP3 or MP4 audio — saved without tagging",
-                        feed_index
-                    ),
-                });
-                continue;
-            }
-        };
+    match tagged {
+        Ok(true) => {
+            let _ = tx.send(DownloadEvent::Tagged {
+                episode_name: episode_title,
+                index: batch_index,
+            });
+        }
+        Ok(false) => {}
+        Err(e) => {
+            let _ = tx.send(DownloadEvent::Error {
+                message: format!(
+                    "Failed to write tags for episode {} — skipping tagging: {}",
+                    feed_index, e
+                ),
+                active_index: None,
+            });
+        }
+    }
+}
 
-        match tagged {
-            Ok(true) => {
-                let _ = tx.send(DownloadEvent::Tagged {
-                    episode_name: episode_title,
-                });
+/// Stream an episode's HTTP body directly to disk in a temp file and atomically
+/// rename it into place. For MP3 files that need ID3 tagging without `ffmpeg`,
+/// rewrites the leading ID3v2 tag in memory and writes the audio frames once,
+/// eliminating the post-download full-file read-and-copy pass.
+#[allow(clippy::too_many_arguments)]
+async fn stream_response_to_disk(
+    mut response: reqwest::Response,
+    request_url: &Url,
+    final_url: &Url,
+    channel_path: &Path,
+    podcast: &Podcast,
+    feed_index: usize,
+    episode_title: &str,
+    task_idx: usize,
+    path_locks: &PathLocks,
+) -> std::result::Result<StreamedEpisode, String> {
+    let mut head = Vec::with_capacity(64 * 1024);
+    let mut eof = false;
+
+    while head.len() < 12 {
+        match response.chunk().await {
+            Ok(Some(chunk)) => head.extend_from_slice(&chunk),
+            Ok(None) => {
+                eof = true;
+                break;
             }
-            Ok(false) => {}
             Err(e) => {
-                let _ = tx.send(DownloadEvent::Error {
-                    message: format!(
-                        "Failed to write tags for episode {} — skipping tagging: {}",
-                        feed_index, e
-                    ),
-                });
+                return Err(format!(
+                    "Failed to read response for episode {} — skipping: {}",
+                    feed_index, e
+                ));
             }
         }
     }
 
-    let _ = tx.send(DownloadEvent::Finished);
-    Ok(())
+    let mut deferred_large_id3 = false;
+    let inline_id3_len = if head.starts_with(b"ID3") {
+        match id3v2_len(&head) {
+            Some(tag_len) if tag_len <= MAX_INLINE_ID3_BYTES => {
+                let needed = tag_len.saturating_add(12);
+                while !eof && head.len() < needed {
+                    match response.chunk().await {
+                        Ok(Some(chunk)) => head.extend_from_slice(&chunk),
+                        Ok(None) => {
+                            eof = true;
+                            break;
+                        }
+                        Err(e) => {
+                            return Err(format!(
+                                "Failed to read response for episode {} — skipping: {}",
+                                feed_index, e
+                            ));
+                        }
+                    }
+                }
+                if tag_len <= head.len() {
+                    Some(tag_len)
+                } else {
+                    None
+                }
+            }
+            Some(_) => {
+                deferred_large_id3 = true;
+                None
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
+
+    let mut container = AudioContainer::sniff(&head);
+    let can_inline_tag = !deferred_large_id3
+        && container == AudioContainer::Mp3
+        && Reencode::plan(podcast, container).is_none()
+        && (podcast.overwrite_tags || podcast.remove_images)
+        && (inline_id3_len.is_some()
+            || (!head.starts_with(b"ID3")
+                && podcast.remove_existing_tags
+                && podcast.overwrite_tags));
+
+    let inline_replacement = if can_inline_tag {
+        let title = tag_title(podcast, feed_index, episode_title, None);
+        let existing_tag_bytes = inline_id3_len.map(|len| &head[..len]);
+        build_inline_id3_header(existing_tag_bytes, podcast, &title)
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+
+    let temp_path = short_temp_path(channel_path, task_idx, "dl");
+    let mut temp_guard = TempFileGuard::new(temp_path.clone());
+
+    let file = match tokio::fs::File::create(&temp_path).await {
+        Ok(f) => f,
+        Err(e) => {
+            return Err(format!(
+                "Failed to create file for episode {} — skipping: {}",
+                feed_index, e
+            ));
+        }
+    };
+    let mut writer = BufWriter::with_capacity(FILE_WRITE_BUFFER, file);
+
+    let write_initial = async {
+        if let Some((ref new_tag_bytes, skip_len)) = inline_replacement {
+            writer.write_all(new_tag_bytes).await?;
+            writer.write_all(&head[skip_len..]).await?;
+        } else {
+            writer.write_all(&head).await?;
+        }
+        Ok::<(), io::Error>(())
+    }
+    .await;
+
+    if let Err(e) = write_initial {
+        drop(writer);
+        return Err(format!(
+            "Failed to write episode {} — skipping: {}",
+            feed_index, e
+        ));
+    }
+    drop(head);
+
+    if !eof {
+        loop {
+            match response.chunk().await {
+                Ok(Some(chunk)) => {
+                    if let Err(e) = writer.write_all(&chunk).await {
+                        drop(writer);
+                        return Err(format!(
+                            "Failed to write episode {} — skipping: {}",
+                            feed_index, e
+                        ));
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    drop(writer);
+                    return Err(format!(
+                        "Failed to read response for episode {} — skipping: {}",
+                        feed_index, e
+                    ));
+                }
+            }
+        }
+    }
+
+    if let Err(e) = writer.flush().await {
+        drop(writer);
+        return Err(format!(
+            "Failed to write episode {} — skipping: {}",
+            feed_index, e
+        ));
+    }
+    drop(writer);
+
+    if deferred_large_id3 {
+        let sniff_path = temp_path.clone();
+        if let Ok(sniffed) = tokio::task::spawn_blocking(move || sniff_file(&sniff_path)).await
+            && let Ok(found) = sniffed
+        {
+            container = found;
+        }
+    }
+
+    let final_name = download_file_name(
+        podcast.overwrite_file_name,
+        episode_title,
+        request_url,
+        final_url,
+        container,
+    );
+    let final_path = channel_path.join(&final_name);
+    let path_guard = path_locks.lock(&final_path).await;
+
+    if let Err(e) = tokio::fs::rename(&temp_path, &final_path).await {
+        return Err(format!(
+            "Failed to write episode {} — skipping: {}",
+            feed_index, e
+        ));
+    }
+    temp_guard.disarm();
+
+    Ok(StreamedEpisode {
+        path: final_path,
+        container,
+        already_tagged: inline_replacement.is_some(),
+        _path_guard: path_guard,
+    })
+}
+
+/// Sniff a file's container by reading only its leading header bytes and, if it
+/// starts with a valid ID3v2 header, seeking past that tag to inspect the audio.
+fn sniff_file(path: &Path) -> io::Result<AudioContainer> {
+    let mut file = fs::File::open(path)?;
+    let mut header = [0u8; 12];
+    let n = file.read(&mut header)?;
+    let slice = &header[..n];
+    if slice.starts_with(b"ID3") {
+        if let Some(tag_len) = id3v2_len(slice)
+            && file.seek(SeekFrom::Start(tag_len as u64)).is_ok()
+        {
+            let mut after = [0u8; 4];
+            let m = file.read(&mut after).unwrap_or(0);
+            let rest = &after[..m];
+            return Ok(if rest.starts_with(b"fLaC") {
+                AudioContainer::Flac
+            } else if rest.len() >= 2 && rest[0] == 0xFF && rest[1] & 0xF6 == 0xF0 {
+                AudioContainer::Adts
+            } else {
+                AudioContainer::Mp3
+            });
+        }
+        return Ok(AudioContainer::Mp3);
+    }
+    Ok(AudioContainer::sniff(slice))
+}
+
+/// Build an encoded ID3v2 header in memory from `existing_tag_bytes` (when the
+/// stream began with an ID3v2 tag), returning `(encoded_bytes, bytes_to_skip)`.
+fn build_inline_id3_header(
+    existing_tag_bytes: Option<&[u8]>,
+    podcast: &Podcast,
+    title: &str,
+) -> Result<Option<(Vec<u8>, usize)>> {
+    let skip_len = existing_tag_bytes.map_or(0, |b| b.len());
+    let mut tag = if podcast.remove_existing_tags && podcast.overwrite_tags {
+        Tag::new()
+    } else if let Some(raw) = existing_tag_bytes {
+        Tag::read_from2(Cursor::new(raw))?
+    } else {
+        if podcast.remove_images && !podcast.overwrite_tags {
+            return Ok(None);
+        }
+        Tag::new()
+    };
+
+    apply_id3_tag_edits(&mut tag, podcast, title);
+
+    let mut encoded = Vec::new();
+    tag.write_to(&mut encoded, tag.version())?;
+    Ok(Some((encoded, skip_len)))
+}
+
+fn apply_id3_tag_edits(tag: &mut Tag, podcast: &Podcast, title: &str) {
+    if podcast.remove_images {
+        tag.remove("APIC");
+    }
+
+    if podcast.overwrite_tags {
+        if podcast.overwrite_title {
+            tag.set_title(title);
+        }
+        if podcast.overwrite_album_name {
+            tag.set_album(podcast.effective_album_name());
+        }
+        if podcast.overwrite_artist {
+            tag.set_album_artist(&podcast.artist);
+            tag.set_artist(&podcast.artist);
+        }
+    }
 }
 
 /// The audio container of a downloaded episode, sniffed from its first bytes.
@@ -646,29 +1190,99 @@ enum Conversion {
     Failed(String),
 }
 
-/// Re-encodes `source` to MP3 at `target` with `ffmpeg`, applying the planned effects,
-/// keeping cover art and metadata.
+/// Inline metadata and cover-art instructions applied directly during `ffmpeg`
+/// re-encoding, avoiding a second full-file MP3 read-and-rewrite pass afterward.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FfmpegTagArgs {
+    drop_video: bool,
+    strip_chapters: bool,
+    map_metadata: &'static str,
+    metadata_args: Vec<String>,
+}
+
+impl FfmpegTagArgs {
+    fn from_podcast(podcast: &Podcast, title: &str) -> Self {
+        let strip_existing = podcast.remove_existing_tags && podcast.overwrite_tags;
+        let drop_video = podcast.remove_images || strip_existing;
+        let map_metadata = if strip_existing { "-1" } else { "0" };
+        let mut metadata_args = Vec::new();
+        if podcast.overwrite_tags {
+            if podcast.overwrite_title {
+                metadata_args.push("-metadata".to_string());
+                metadata_args.push(format!("title={title}"));
+            }
+            if podcast.overwrite_album_name {
+                metadata_args.push("-metadata".to_string());
+                metadata_args.push(format!("album={}", podcast.effective_album_name()));
+            }
+            if podcast.overwrite_artist {
+                metadata_args.push("-metadata".to_string());
+                metadata_args.push(format!("artist={}", podcast.artist));
+                metadata_args.push("-metadata".to_string());
+                metadata_args.push(format!("album_artist={}", podcast.artist));
+            }
+        }
+        Self {
+            drop_video,
+            strip_chapters: strip_existing,
+            map_metadata,
+            metadata_args,
+        }
+    }
+}
+
+/// Re-encodes `source` to MP3 at `target` with `ffmpeg`, applying the planned
+/// effects and inline tags in a single pass.
 ///
-/// `ffmpeg` writes to a `.part` file next to `target`, which is renamed into place only
-/// after it succeeds, and `source` is removed only after that, so every failure leaves
-/// the original download on disk. `source` and `target` may be the same path. When
-/// copying a video stream fails, which happens for real video rather than cover art,
-/// the conversion is retried once with video dropped; if that fails too, both failures
-/// are reported. A run that exceeds [`FFMPEG_TIMEOUT`] is killed and not retried.
-async fn convert_to_mp3(source: &Path, target: &Path, reencode: Reencode) -> Conversion {
+/// `ffmpeg` writes to a short, process-unique `.part` file in `target`'s
+/// directory (cleaned up on drop if cancelled), renamed into place only after
+/// it succeeds, and `source` is removed only after that, so every failure
+/// leaves the original download on disk. `source` and `target` may be the same
+/// path. When cover art is kept and copying a video stream fails (for real
+/// video rather than cover art), the conversion is retried once with video
+/// dropped; if that fails too, both failures are reported. A run that exceeds
+/// [`FFMPEG_TIMEOUT`] is killed and not retried.
+async fn convert_to_mp3(
+    source: &Path,
+    target: &Path,
+    reencode: Reencode,
+    tag_args: &FfmpegTagArgs,
+    task_idx: usize,
+) -> Conversion {
     let (source, target) = match (std::path::absolute(source), std::path::absolute(target)) {
         (Ok(source), Ok(target)) => (source, target),
         (Err(e), _) | (_, Err(e)) => {
             return Conversion::Failed(format!("could not resolve the file path: {}", e));
         }
     };
-    let mut partial = target.as_os_str().to_owned();
-    partial.push(".part");
-    let partial = PathBuf::from(partial);
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    let partial = short_temp_path(parent, task_idx, "mp3");
+    let mut partial_guard = TempFileGuard::new(partial.clone());
 
-    let mut result = run_ffmpeg(&source, &partial, reencode, FFMPEG_KEEP_ART_ARGS).await;
-    if let FfmpegRun::Failed(first) = result {
-        result = match run_ffmpeg(&source, &partial, reencode, FFMPEG_DROP_VIDEO_ARGS).await {
+    let mut result = if tag_args.drop_video {
+        run_ffmpeg(
+            &source,
+            &partial,
+            reencode,
+            tag_args,
+            FFMPEG_DROP_VIDEO_ARGS,
+        )
+        .await
+    } else {
+        run_ffmpeg(&source, &partial, reencode, tag_args, FFMPEG_KEEP_ART_ARGS).await
+    };
+    if !tag_args.drop_video
+        && let FfmpegRun::Failed(first) = result
+    {
+        result = match run_ffmpeg(
+            &source,
+            &partial,
+            reencode,
+            tag_args,
+            FFMPEG_DROP_VIDEO_ARGS,
+        )
+        .await
+        {
             FfmpegRun::Failed(second) if second == first => FfmpegRun::Failed(first),
             FfmpegRun::Failed(second) => {
                 FfmpegRun::Failed(format!("{}; without video: {}", first, second))
@@ -681,25 +1295,26 @@ async fn convert_to_mp3(source: &Path, target: &Path, reencode: Reencode) -> Con
         FfmpegRun::Succeeded => {}
         FfmpegRun::Missing => return Conversion::FfmpegMissing,
         FfmpegRun::TimedOut => {
-            let _ = fs::remove_file(&partial);
             return Conversion::Failed(format!(
                 "ffmpeg took longer than {} minutes and was stopped",
                 FFMPEG_TIMEOUT.as_secs() / 60
             ));
         }
         FfmpegRun::Failed(reason) => {
-            let _ = fs::remove_file(&partial);
             return Conversion::Failed(reason);
         }
     }
 
-    if let Err(e) = fs::rename(&partial, &target) {
-        let _ = fs::remove_file(&partial);
+    if let Err(e) = tokio::fs::rename(&partial, &target).await {
         return Conversion::Failed(format!("could not move the MP3 into place: {}", e));
     }
+    partial_guard.disarm();
 
     let leftover = if source != target {
-        fs::remove_file(&source).err().map(|e| e.to_string())
+        tokio::fs::remove_file(&source)
+            .await
+            .err()
+            .map(|e| e.to_string())
     } else {
         None
     };
@@ -729,6 +1344,7 @@ async fn run_ffmpeg(
     source: &Path,
     output: &Path,
     reencode: Reencode,
+    tag_args: &FfmpegTagArgs,
     stream_args: &[&str],
 ) -> FfmpegRun {
     let mut command = tokio::process::Command::new("ffmpeg");
@@ -737,7 +1353,13 @@ async fn run_ffmpeg(
         .args(["-f", reencode.input_format, "-i"])
         .arg(file_url(source))
         .args(stream_args)
+        .args(["-map_metadata", tag_args.map_metadata]);
+    if tag_args.strip_chapters {
+        command.args(["-map_chapters", "-1"]);
+    }
+    command
         .args(reencode.filter_args())
+        .args(&tag_args.metadata_args)
         .args(FFMPEG_OUTPUT_ARGS)
         .arg(file_url(output))
         .stdin(Stdio::null())
@@ -797,13 +1419,12 @@ const FFMPEG_INPUT_ARGS: &[&str] = &[
 /// First audio stream, plus cover art copied as an attached picture when present.
 const FFMPEG_KEEP_ART_ARGS: &[&str] = &["-map", "0:a:0", "-map", "0:v?", "-c:v", "copy"];
 
-/// First audio stream only, for sources whose video stream MP3 cannot hold.
+/// First audio stream only, for sources whose video stream MP3 cannot hold or when
+/// cover art is stripped.
 const FFMPEG_DROP_VIDEO_ARGS: &[&str] = &["-map", "0:a:0", "-vn"];
 
-/// Encoding: LAME VBR quality 4 (about 130–165 kbps) with the source metadata kept.
+/// Encoding: LAME VBR quality 4 (about 130–165 kbps) with ID3v2.3 tags.
 const FFMPEG_OUTPUT_ARGS: &[&str] = &[
-    "-map_metadata",
-    "0",
     "-codec:a",
     "libmp3lame",
     "-q:a",
@@ -868,22 +1489,7 @@ fn write_id3_tags(path: &Path, podcast: &Podcast, title: &str) -> Result<bool> {
         }
     };
 
-    if podcast.remove_images {
-        tag.remove("APIC");
-    }
-
-    if podcast.overwrite_tags {
-        if podcast.overwrite_title {
-            tag.set_title(title);
-        }
-        if podcast.overwrite_album_name {
-            tag.set_album(podcast.effective_album_name());
-        }
-        if podcast.overwrite_artist {
-            tag.set_album_artist(&podcast.artist);
-            tag.set_artist(&podcast.artist);
-        }
-    }
+    apply_id3_tag_edits(&mut tag, podcast, title);
 
     tag.write_to_path(path, tag.version())?;
     Ok(true)
@@ -1005,7 +1611,7 @@ mod tests {
         let dir = std::env::temp_dir().join("agentp_remove_images_test");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("episode.mp3");
-        File::create(&path).unwrap();
+        fs::File::create(&path).unwrap();
 
         let mut tag = Tag::new();
         tag.set_title("Episode One");
@@ -1767,5 +2373,282 @@ Invalid data found when processing input
         );
 
         assert_eq!(result, "default.m4a");
+    }
+
+    #[test]
+    fn inline_id3_header_rewrites_tags_and_strips_picture_in_memory() {
+        use id3::Version;
+        use id3::frame::{Content, Picture, PictureType};
+
+        let mut source_tag = Tag::new();
+        source_tag.set_title("Old Title");
+        source_tag.set_album("Old Album");
+        source_tag.set_artist("Old Artist");
+        source_tag.add_frame(id3::Frame::with_content(
+            "APIC",
+            Content::Picture(Picture {
+                mime_type: "image/jpeg".to_string(),
+                picture_type: PictureType::CoverFront,
+                description: "cover".to_string(),
+                data: vec![0xFF, 0xD8, 0xFF, 0xE0],
+            }),
+        ));
+        let mut raw_tag = Vec::new();
+        source_tag.write_to(&mut raw_tag, Version::Id3v24).unwrap();
+
+        let podcast = Podcast {
+            name: "Show".into(),
+            album_name: "My Album".into(),
+            artist: "My Artist".into(),
+            overwrite_tags: true,
+            overwrite_title: true,
+            overwrite_album_name: true,
+            overwrite_artist: true,
+            remove_images: true,
+            remove_existing_tags: false,
+            ..Podcast::default()
+        };
+
+        let (encoded, skip_len) = build_inline_id3_header(Some(&raw_tag), &podcast, "New Title")
+            .unwrap()
+            .expect("should build inline header");
+        assert_eq!(skip_len, raw_tag.len());
+
+        let parsed = Tag::read_from2(Cursor::new(&encoded)).unwrap();
+        assert_eq!(parsed.title(), Some("New Title"));
+        assert_eq!(parsed.album(), Some("My Album"));
+        assert_eq!(parsed.artist(), Some("My Artist"));
+        assert_eq!(parsed.album_artist(), Some("My Artist"));
+        assert_eq!(parsed.pictures().count(), 0);
+    }
+
+    #[test]
+    fn ffmpeg_tag_args_respect_overwrite_strip_and_remove_images() {
+        let mut podcast = Podcast {
+            name: "Pod".into(),
+            album_name: "Pod Album".into(),
+            artist: "Host".into(),
+            overwrite_tags: true,
+            overwrite_title: true,
+            overwrite_album_name: true,
+            overwrite_artist: true,
+            remove_images: false,
+            remove_existing_tags: false,
+            ..Podcast::default()
+        };
+
+        let keep_art = FfmpegTagArgs::from_podcast(&podcast, "001 Ep");
+        assert!(!keep_art.drop_video);
+        assert_eq!(keep_art.map_metadata, "0");
+        assert!(keep_art.metadata_args.contains(&"title=001 Ep".to_string()));
+        assert!(
+            keep_art
+                .metadata_args
+                .contains(&"album=Pod Album".to_string())
+        );
+        assert!(keep_art.metadata_args.contains(&"artist=Host".to_string()));
+        assert!(
+            keep_art
+                .metadata_args
+                .contains(&"album_artist=Host".to_string())
+        );
+
+        podcast.remove_existing_tags = true;
+        let stripped = FfmpegTagArgs::from_podcast(&podcast, "001 Ep");
+        assert!(stripped.drop_video);
+        assert!(stripped.strip_chapters);
+        assert_eq!(stripped.map_metadata, "-1");
+
+        podcast.overwrite_tags = false;
+        podcast.remove_images = true;
+        let strip_art_only = FfmpegTagArgs::from_podcast(&podcast, "001 Ep");
+        assert!(strip_art_only.drop_video);
+        assert!(!strip_art_only.strip_chapters);
+        assert_eq!(strip_art_only.map_metadata, "0");
+        assert!(strip_art_only.metadata_args.is_empty());
+    }
+
+    #[test]
+    fn short_temp_path_stays_well_under_filename_limits() {
+        let dir = Path::new("Pod");
+        let path = short_temp_path(dir, 999, "dl");
+        let name = path.file_name().unwrap().to_str().unwrap();
+        assert!(name.len() < 40, "temp name too long: {name}");
+        assert!(name.starts_with(".agentp-"));
+        assert!(name.ends_with(".dl.part"));
+    }
+
+    #[tokio::test]
+    async fn http_error_status_is_rejected_without_saving_file() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..3 {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut req_buf = [0u8; 1024];
+                    let _ = socket.read(&mut req_buf).await;
+                    let body = r#"{"error":"rate limited"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nRetry-After: 0\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("agentp_429_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let podcast = Podcast {
+            name: "RateLimitPod".into(),
+            album_name: "RateLimitPod".into(),
+            ..Podcast::default()
+        };
+        let targets = vec![DownloadTarget {
+            feed_index: 1,
+            title: Some("Ep 1".into()),
+            enclosure_url: Some(format!("http://{addr}/ep.mp3")),
+        }];
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        download_selected_episodes_with_targets(
+            dir.to_str().unwrap(),
+            &podcast,
+            targets,
+            vec![1],
+            tx,
+        )
+        .await
+        .unwrap();
+
+        let mut errors = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                DownloadEvent::Error { message, .. } => errors.push(message),
+                DownloadEvent::Finished => break,
+                _ => {}
+            }
+        }
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains("429"), "{}", errors[0]);
+        assert!(
+            fs::read_dir(dir.join("RateLimitPod"))
+                .unwrap()
+                .next()
+                .is_none(),
+            "no audio file should be written on HTTP 429"
+        );
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn concurrent_downloads_stream_and_inline_tag_multiple_episodes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let mut source_tag = Tag::new();
+        source_tag.set_title("Upstream");
+        let mut mp3_bytes = Vec::new();
+        source_tag
+            .write_to(&mut mp3_bytes, id3::Version::Id3v24)
+            .unwrap();
+        mp3_bytes.extend_from_slice(&[0xFF, 0xFB, 0x90, 0x64, 0x00, 0x00, 0x00, 0x00]);
+        let mp3_bytes = Arc::new(mp3_bytes);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let payload = Arc::clone(&mp3_bytes);
+        let server = tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let body = Arc::clone(&payload);
+                tokio::spawn(async move {
+                    let mut req_buf = [0u8; 1024];
+                    let _ = socket.read(&mut req_buf).await;
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = socket.write_all(header.as_bytes()).await;
+                    let _ = socket.write_all(&body).await;
+                });
+            }
+        });
+
+        let dir =
+            std::env::temp_dir().join(format!("agentp_concurrent_dl_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let podcast = Podcast {
+            name: "ConcurrentPod".into(),
+            album_name: "ConcurrentPod".into(),
+            artist: "Tester".into(),
+            overwrite_tags: true,
+            overwrite_title: true,
+            overwrite_album_name: true,
+            overwrite_artist: true,
+            overwrite_file_name: true,
+            append_number_to_title: false,
+            ..Podcast::default()
+        };
+
+        let targets: Vec<DownloadTarget> = (1..=4)
+            .rev()
+            .map(|feed_index| DownloadTarget {
+                feed_index,
+                title: Some(format!("Episode {feed_index}")),
+                enclosure_url: Some(format!("http://{addr}/ep-{feed_index}.mp3")),
+            })
+            .collect();
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        download_selected_episodes_with_targets(
+            dir.to_str().unwrap(),
+            &podcast,
+            targets,
+            vec![1, 2, 3, 4],
+            tx,
+        )
+        .await
+        .unwrap();
+
+        let mut completed = 0;
+        let mut tagged = 0;
+        let mut errors = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                DownloadEvent::Completed { .. } => completed += 1,
+                DownloadEvent::Tagged { .. } => tagged += 1,
+                DownloadEvent::Error { message, .. } => errors.push(message),
+                DownloadEvent::Finished => break,
+                _ => {}
+            }
+        }
+        assert!(errors.is_empty(), "unexpected errors: {errors:?}");
+        assert_eq!(completed, 4);
+        assert_eq!(tagged, 4);
+
+        for i in 1..=4 {
+            let path = dir.join("ConcurrentPod").join(format!("Episode {i}.mp3"));
+            let tag = Tag::read_from_path(&path).unwrap();
+            assert_eq!(tag.title(), Some(format!("Episode {i}").as_str()));
+            assert_eq!(tag.artist(), Some("Tester"));
+            assert_eq!(tag.album(), Some("ConcurrentPod"));
+        }
+
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1,6 +1,7 @@
 //! Core data types for podcasts, episodes, and download events.
 
 use std::fmt;
+use std::sync::LazyLock;
 
 use serde::{Deserialize, Serialize};
 
@@ -381,10 +382,14 @@ impl fmt::Display for PlaybackSpeed {
     }
 }
 
+static DEFAULT_PODCAST: LazyLock<Podcast> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("../../default.config.json"))
+        .expect("default.config.json must be valid")
+});
+
 impl Default for Podcast {
     fn default() -> Self {
-        serde_json::from_str(include_str!("../../default.config.json"))
-            .expect("default.config.json must be valid")
+        DEFAULT_PODCAST.clone()
     }
 }
 
@@ -400,9 +405,6 @@ pub struct Config {
     #[serde(default)]
     pub banner_style: BannerStyle,
 }
-
-/// How the lists show an episode's publish date, such as `Sep 10, 2025`.
-pub const DISPLAY_DATE_FORMAT: &str = "%b %d, %Y";
 
 /// Metadata for a single episode parsed from an RSS feed.
 #[derive(Debug, Clone)]
@@ -424,19 +426,29 @@ pub enum DownloadEvent {
     },
     Completed {
         episode_name: String,
+        index: usize,
     },
     /// `ffmpeg` has started re-encoding the episode, which can take minutes on a
-    /// long episode with effects on; `Converted` or a `Warning` follows.
+    /// long episode with effects on; `Converted` or `ReencodeEnded` follows.
     Reencoding {
         episode_name: String,
+        index: usize,
     },
     /// `ffmpeg` re-encoded the episode to MP3, applying `effects`.
     Converted {
         episode_name: String,
+        index: usize,
         effects: AudioEffects,
+    },
+    /// `ffmpeg` stopped without producing a converted file (missing, timed out,
+    /// or failed); a `Warning` carries the reason.
+    ReencodeEnded {
+        episode_name: String,
+        index: usize,
     },
     Tagged {
         episode_name: String,
+        index: usize,
     },
     /// Something went wrong but the episode is on disk and usable, such as a
     /// conversion that could not run; it does not fail the download.
@@ -445,6 +457,7 @@ pub enum DownloadEvent {
     },
     Error {
         message: String,
+        active_index: Option<usize>,
     },
     Finished,
 }

@@ -81,6 +81,23 @@ fn eyes_closed(elapsed: Duration) -> bool {
     elapsed.as_millis() % BLINK_PERIOD_MS >= BLINK_PERIOD_MS - BLINK_CLOSED_MS
 }
 
+/// Time until the banner's visual state next changes (next typewriter column
+/// during the initial reveal, or the next blink edge once revealed).
+pub(crate) fn next_frame_delay(elapsed: Duration) -> Duration {
+    let reveal_columns = widest(&WORDMARK_JOINED).max(widest(&WORDMARK_ASCII));
+    if revealed_columns(elapsed) < reveal_columns {
+        return Duration::from_millis(20);
+    }
+    let phase = elapsed.as_millis() % BLINK_PERIOD_MS;
+    let blink_start = BLINK_PERIOD_MS - BLINK_CLOSED_MS;
+    let wait_ms = if phase < blink_start {
+        blink_start - phase
+    } else {
+        BLINK_PERIOD_MS - phase
+    };
+    Duration::from_millis((wait_ms as u64).max(1))
+}
+
 fn prefix(row: &'static str, columns: usize) -> &'static str {
     row.char_indices()
         .nth(columns)
@@ -173,5 +190,21 @@ mod tests {
             assert_eq!(open[row] == closed[row], row != EYES_ROW);
         }
         assert_eq!(closed[EYES_ROW].width(), open[EYES_ROW].width());
+    }
+
+    #[test]
+    fn next_frame_delay_ticks_fast_during_reveal_then_sleeps_until_blink() {
+        assert_eq!(
+            next_frame_delay(Duration::from_millis(100)),
+            Duration::from_millis(20)
+        );
+        assert_eq!(
+            next_frame_delay(Duration::from_millis(1000)),
+            Duration::from_millis(2850)
+        );
+        assert_eq!(
+            next_frame_delay(Duration::from_millis(3900)),
+            Duration::from_millis(100)
+        );
     }
 }

@@ -28,6 +28,12 @@ impl App {
         self.episode_prompt = None;
         self.episode_jump_buffer.clear();
         self.episode_jump_error = None;
+        self.max_feed_index = self
+            .episodes
+            .iter()
+            .map(|ep| ep.feed_index)
+            .max()
+            .unwrap_or(0);
         self.episode_search_index = self.episodes.iter().map(SearchEntry::new).collect();
         self.episode_visible = (0..self.episodes.len()).collect();
     }
@@ -187,12 +193,7 @@ impl App {
                 .position(|episode| episode.feed_index == number)
         });
         let Some(index) = index else {
-            let newest = self
-                .episodes
-                .iter()
-                .map(|episode| episode.feed_index)
-                .max()
-                .unwrap_or(0);
+            let newest = self.max_feed_index;
             self.episode_jump_error = Some(format!(
                 "No episode #{typed} in this feed (it has #1 to #{newest})"
             ));

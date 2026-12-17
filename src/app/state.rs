@@ -1,12 +1,15 @@
 //! Core application state, screen enum, and episode/download logic.
 
-use std::time::Instant;
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 use crossterm::event::KeyCode;
 use ratatui::widgets::ListState;
 
 use super::episode_filter::EpisodePrompt;
-use crate::podcast::{Config, DownloadEvent, EpisodeInfo, Podcast, SearchEntry};
+use crate::podcast::{
+    Config, DownloadEvent, DownloadTarget, EpisodeInfo, FetchedFeed, Podcast, SearchEntry,
+};
 
 use super::add_podcast_wizard::{AddPodcastState, WIZARD_STEPS, WizardStepKind};
 use super::commands::{COMMANDS, CommandPaletteState, palette_command_visible};
@@ -60,17 +63,26 @@ pub struct CompletedEpisode {
     pub tagged: bool,
 }
 
-/// Tracks progress of an in-flight download batch.
+/// How long a cached episode list stays fresh in the TUI before being
+/// re-fetched on podcast open.
+pub const FEED_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
+
+/// Tracks progress of an in-flight download batch, including concurrent
+/// episode downloads and parallel `ffmpeg` re-encodes.
 #[derive(Debug, Clone)]
 pub struct DownloadProgress {
     pub current_episode: String,
     pub current_index: usize,
     pub total: usize,
     pub completed: Vec<CompletedEpisode>,
-    /// Position in `completed` of the episode `ffmpeg` is re-encoding right now.
-    /// Set by `Reencoding` and cleared by whatever event comes next, since every
-    /// re-encode ends in a `Converted` or a `Warning`.
-    pub reencoding: Option<usize>,
+    /// Batch index (1-based) corresponding to each entry in `completed`, so
+    /// concurrent events match their exact row even when two episodes share a title.
+    completed_indices: Vec<usize>,
+    /// Positions in `completed` of every episode `ffmpeg` is re-encoding right
+    /// now, in start order; the last entry is the one the header shows.
+    pub active_reencodes: Vec<usize>,
+    /// Batch indices of HTTP audio transfers currently in flight.
+    in_flight_downloads: HashSet<usize>,
     pub finished: bool,
     pub warnings: Vec<String>,
     pub errors: Vec<String>,
@@ -84,29 +96,55 @@ impl DownloadProgress {
             current_index: 0,
             total: 0,
             completed: Vec::new(),
-            reencoding: None,
+            completed_indices: Vec::new(),
+            active_reencodes: Vec::new(),
+            in_flight_downloads: HashSet::new(),
             finished: false,
             warnings: Vec::new(),
             errors: Vec::new(),
         }
     }
 
-    /// The most recent `completed` row named `episode_name`.
-    ///
-    /// Episodes are processed one at a time and each one's `Reencoding`,
-    /// `Converted` and `Tagged` follow its own `Completed`, so the latest match
-    /// is that episode even when several share a title.
-    pub fn latest_completed(&self, episode_name: &str) -> Option<usize> {
+    /// The `completed` row for batch position `index`, falling back to the
+    /// most recent row named `episode_name` when `index` is zero.
+    pub fn completed_row(&self, index: usize, episode_name: &str) -> Option<usize> {
+        if index != 0
+            && let Some(row) = self.completed_indices.iter().rposition(|&i| i == index)
+        {
+            return Some(row);
+        }
         self.completed
             .iter()
             .rposition(|ep| ep.name == episode_name)
     }
 
-    /// Name of the episode `ffmpeg` is re-encoding right now, if any.
+    /// Whether `completed[row]` is currently being re-encoded by `ffmpeg`.
+    pub fn is_reencoding(&self, row: usize) -> bool {
+        self.active_reencodes.contains(&row)
+    }
+
+    /// Batch position in `completed` of the most recently started active
+    /// `ffmpeg` re-encode, if any.
+    pub fn reencoding(&self) -> Option<usize> {
+        self.active_reencodes.last().copied()
+    }
+
+    /// Name of the most recently started episode `ffmpeg` is re-encoding, if any.
     pub fn reencoding_name(&self) -> Option<&str> {
-        self.reencoding
+        self.reencoding()
             .and_then(|row| self.completed.get(row))
             .map(|ep| ep.name.as_str())
+    }
+
+    /// Number of HTTP audio transfers currently in flight.
+    pub fn active_downloads(&self) -> usize {
+        self.in_flight_downloads.len()
+    }
+
+    /// Forget that `row`'s re-encode is active, exposing any earlier one that
+    /// is still running as the newest.
+    fn finish_reencode(&mut self, row: usize) {
+        self.active_reencodes.retain(|&r| r != row);
     }
 
     /// True until the batch reports `Finished`.
@@ -254,6 +292,14 @@ pub struct App {
     pub should_quit: bool,
 
     pub episodes: Vec<EpisodeInfo>,
+    /// Download targets parsed from the same RSS feed as `episodes`, so
+    /// starting a download reuses them without a second HTTP fetch.
+    pub episode_targets: Vec<DownloadTarget>,
+    /// Cached feeds keyed by `feed_url` with fetch timestamp for instant
+    /// re-entry; entries expire after [`FEED_CACHE_TTL`] and clear on refresh.
+    pub feed_cache: HashMap<String, (Instant, FetchedFeed)>,
+    /// Highest `feed_index` in `episodes`, cached to avoid scanning every frame.
+    pub max_feed_index: usize,
     pub episode_selected: Vec<bool>,
     pub episode_list_state: ListState,
     /// Indices into `episodes` that the search leaves showing, in list order.
@@ -319,6 +365,9 @@ impl App {
             download_progress: DownloadProgress::new(),
             should_quit: false,
             episodes: Vec::new(),
+            episode_targets: Vec::new(),
+            feed_cache: HashMap::new(),
+            max_feed_index: 0,
             episode_selected: Vec::new(),
             episode_list_state: ListState::default(),
             episode_visible: Vec::new(),
@@ -447,6 +496,7 @@ impl App {
         self.podcast_delete_pending = None;
         self.screen = Screen::EpisodeSelect;
         self.episodes.clear();
+        self.episode_targets.clear();
         self.episode_selected.clear();
         self.episode_list_state = ListState::default();
         self.reset_episode_view();
@@ -458,12 +508,19 @@ impl App {
     pub fn set_episodes(&mut self, episodes: Vec<EpisodeInfo>) {
         let count = episodes.len();
         self.episodes = episodes;
+        self.episode_targets.clear();
         self.episode_selected = vec![false; count];
         self.reset_episode_view();
         if count > 0 {
             self.episode_list_state.select(Some(0));
         }
         self.loading_episodes = false;
+    }
+
+    /// Store a fetched feed (episodes and download targets) and reset selection state.
+    pub fn set_fetched_feed(&mut self, fetched: FetchedFeed) {
+        self.set_episodes(fetched.episodes);
+        self.episode_targets = fetched.targets;
     }
 
     /// Reverse the episode list sort order, keeping the cursor on its episode.
@@ -566,49 +623,83 @@ impl App {
 
     /// Process a download progress event from the background task.
     pub fn handle_download_event(&mut self, event: DownloadEvent) {
-        self.download_progress.reencoding = None;
         match event {
             DownloadEvent::Started {
                 episode_name,
                 index,
                 total,
             } => {
-                self.download_progress.current_episode = episode_name;
-                self.download_progress.current_index = index;
+                if index >= self.download_progress.current_index {
+                    self.download_progress.current_index = index;
+                    self.download_progress.current_episode = episode_name;
+                }
                 self.download_progress.total = total;
+                self.download_progress.in_flight_downloads.insert(index);
             }
-            DownloadEvent::Completed { episode_name } => {
+            DownloadEvent::Completed {
+                episode_name,
+                index,
+            } => {
+                self.download_progress.in_flight_downloads.remove(&index);
                 self.download_progress.completed.push(CompletedEpisode {
                     name: episode_name,
                     reencoded: None,
                     tagged: false,
                 });
+                self.download_progress.completed_indices.push(index);
             }
-            DownloadEvent::Reencoding { episode_name } => {
-                self.download_progress.reencoding =
-                    self.download_progress.latest_completed(&episode_name);
+            DownloadEvent::Reencoding {
+                episode_name,
+                index,
+            } => {
+                if let Some(row) = self.download_progress.completed_row(index, &episode_name)
+                    && !self.download_progress.active_reencodes.contains(&row)
+                {
+                    self.download_progress.active_reencodes.push(row);
+                }
             }
             DownloadEvent::Converted {
                 episode_name,
+                index,
                 effects,
             } => {
-                if let Some(row) = self.download_progress.latest_completed(&episode_name) {
+                if let Some(row) = self.download_progress.completed_row(index, &episode_name) {
                     self.download_progress.completed[row].reencoded =
                         Some(effects.reencode_label());
+                    self.download_progress.finish_reencode(row);
                 }
             }
-            DownloadEvent::Tagged { episode_name } => {
-                if let Some(row) = self.download_progress.latest_completed(&episode_name) {
+            DownloadEvent::ReencodeEnded {
+                episode_name,
+                index,
+            } => {
+                if let Some(row) = self.download_progress.completed_row(index, &episode_name) {
+                    self.download_progress.finish_reencode(row);
+                }
+            }
+            DownloadEvent::Tagged {
+                episode_name,
+                index,
+            } => {
+                if let Some(row) = self.download_progress.completed_row(index, &episode_name) {
                     self.download_progress.completed[row].tagged = true;
                 }
             }
             DownloadEvent::Warning { message } => {
                 self.download_progress.warnings.push(message);
             }
-            DownloadEvent::Error { message } => {
+            DownloadEvent::Error {
+                message,
+                active_index,
+            } => {
+                if let Some(index) = active_index {
+                    self.download_progress.in_flight_downloads.remove(&index);
+                }
                 self.download_progress.errors.push(message);
             }
             DownloadEvent::Finished => {
+                self.download_progress.in_flight_downloads.clear();
+                self.download_progress.active_reencodes.clear();
                 self.download_progress.finished = true;
             }
         }
@@ -856,6 +947,7 @@ mod tests {
         let mut app = test_app();
         app.handle_download_event(DownloadEvent::Completed {
             episode_name: "Done Ep".into(),
+            index: 1,
         });
         assert_eq!(
             app.download_progress.completed,
@@ -878,7 +970,13 @@ mod tests {
         });
         app.handle_download_event(DownloadEvent::Error {
             message: "Episode index 9 is out of range — skipping".into(),
+            active_index: None,
         });
+        assert_eq!(
+            app.download_progress.active_downloads(),
+            1,
+            "an error for an unstarted episode must not decrement active_downloads"
+        );
         assert!(
             app.download_progress.is_active(),
             "a skipped episode must not end a batch that is still downloading"
@@ -888,33 +986,47 @@ mod tests {
     }
 
     #[test]
-    fn a_reencoding_row_is_marked_until_the_next_event() {
+    fn a_reencoding_row_is_marked_until_reencode_ends() {
         let mut app = test_app_one_podcast();
         app.start_download();
         app.handle_download_event(DownloadEvent::Completed {
             episode_name: "Long Ep".into(),
+            index: 1,
         });
         app.handle_download_event(DownloadEvent::Reencoding {
             episode_name: "Long Ep".into(),
+            index: 1,
         });
-        assert_eq!(app.download_progress.reencoding, Some(0));
+        assert_eq!(app.download_progress.reencoding(), Some(0));
         assert_eq!(app.download_progress.reencoding_name(), Some("Long Ep"));
         app.handle_download_event(DownloadEvent::Warning {
-            message: "Could not re-encode episode 1".into(),
+            message: "unrelated warning from another episode".into(),
         });
         assert_eq!(
-            app.download_progress.reencoding, None,
+            app.download_progress.reencoding(),
+            Some(0),
+            "an unrelated warning must not clear an active re-encode"
+        );
+        app.handle_download_event(DownloadEvent::ReencodeEnded {
+            episode_name: "Long Ep".into(),
+            index: 1,
+        });
+        assert_eq!(
+            app.download_progress.reencoding(),
+            None,
             "a failed re-encode must not leave the row marked as running"
         );
         assert_eq!(app.download_progress.reencoding_name(), None);
         app.handle_download_event(DownloadEvent::Reencoding {
             episode_name: "Long Ep".into(),
+            index: 1,
         });
         app.handle_download_event(DownloadEvent::Converted {
             episode_name: "Long Ep".into(),
+            index: 1,
             effects: AudioEffects::default(),
         });
-        assert_eq!(app.download_progress.reencoding, None);
+        assert_eq!(app.download_progress.reencoding(), None);
         assert_eq!(
             app.download_progress.completed[0].reencoded,
             Some(AudioEffects::default().reencode_label())
@@ -930,20 +1042,24 @@ mod tests {
     }
 
     #[test]
-    fn conversion_and_tagging_mark_only_their_own_row_when_titles_repeat() {
+    fn conversion_and_tagging_mark_only_their_own_row_when_titles_repeat_concurrently() {
         let mut app = test_app_one_podcast();
         for event in [
             DownloadEvent::Completed {
                 episode_name: "Bonus".into(),
-            },
-            DownloadEvent::Tagged {
-                episode_name: "Bonus".into(),
+                index: 1,
             },
             DownloadEvent::Completed {
                 episode_name: "Bonus".into(),
+                index: 2,
+            },
+            DownloadEvent::Tagged {
+                episode_name: "Bonus".into(),
+                index: 1,
             },
             DownloadEvent::Converted {
                 episode_name: "Bonus".into(),
+                index: 2,
                 effects: AudioEffects::default(),
             },
         ] {
@@ -976,5 +1092,61 @@ mod tests {
 
         assert_eq!(app.download_progress.warnings, vec!["ffmpeg was not found"]);
         assert!(app.download_progress.errors.is_empty());
+    }
+
+    #[test]
+    fn concurrent_reencodes_track_each_episode_independently() {
+        let mut app = test_app_one_podcast();
+        app.start_download();
+        for event in [
+            DownloadEvent::Started {
+                episode_name: "Ep 1".into(),
+                index: 1,
+                total: 3,
+            },
+            DownloadEvent::Started {
+                episode_name: "Ep 2".into(),
+                index: 2,
+                total: 3,
+            },
+            DownloadEvent::Completed {
+                episode_name: "Ep 1".into(),
+                index: 1,
+            },
+            DownloadEvent::Reencoding {
+                episode_name: "Ep 1".into(),
+                index: 1,
+            },
+            DownloadEvent::Completed {
+                episode_name: "Ep 2".into(),
+                index: 2,
+            },
+            DownloadEvent::Reencoding {
+                episode_name: "Ep 2".into(),
+                index: 2,
+            },
+        ] {
+            app.handle_download_event(event);
+        }
+
+        assert!(app.download_progress.is_reencoding(0));
+        assert!(app.download_progress.is_reencoding(1));
+        assert_eq!(app.download_progress.active_reencodes, vec![0, 1]);
+
+        app.handle_download_event(DownloadEvent::Converted {
+            episode_name: "Ep 1".into(),
+            index: 1,
+            effects: AudioEffects::default(),
+        });
+        assert!(!app.download_progress.is_reencoding(0));
+        assert!(app.download_progress.is_reencoding(1));
+        assert_eq!(app.download_progress.reencoding_name(), Some("Ep 2"));
+
+        app.handle_download_event(DownloadEvent::ReencodeEnded {
+            episode_name: "Ep 2".into(),
+            index: 2,
+        });
+        assert!(!app.download_progress.is_reencoding(1));
+        assert_eq!(app.download_progress.reencoding_name(), None);
     }
 }

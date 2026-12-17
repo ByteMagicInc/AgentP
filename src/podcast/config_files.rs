@@ -3,6 +3,7 @@
 use std::fs;
 use std::fs::File;
 use std::io::BufReader;
+use std::sync::LazyLock;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -25,20 +26,24 @@ pub(super) struct PodcastsFile {
     podcasts: Vec<Podcast>,
 }
 
-/// Return the default download directory path, expanding `~/` to the user's home.
-pub fn default_download_dir_location() -> String {
+static DEFAULT_DOWNLOAD_DIR_RAW: LazyLock<String> = LazyLock::new(|| {
     #[derive(Deserialize)]
     struct Defaults {
         download_dir_location: String,
     }
     let defaults: Defaults = serde_json::from_str(include_str!("../../default.config.json"))
         .expect("default.config.json must be valid");
-    let raw = defaults.download_dir_location;
-    if raw.starts_with("~/") {
+    defaults.download_dir_location
+});
+
+/// Return the default download directory path, expanding `~/` to the user's home.
+pub fn default_download_dir_location() -> String {
+    let raw = DEFAULT_DOWNLOAD_DIR_RAW.as_str();
+    if let Some(rest) = raw.strip_prefix("~/") {
         dirs::home_dir()
             .map(|h| {
                 let mut p = h;
-                for seg in raw[2..].split('/') {
+                for seg in rest.split('/') {
                     p = p.join(seg);
                 }
                 let mut s = p.to_string_lossy().to_string();
@@ -47,9 +52,9 @@ pub fn default_download_dir_location() -> String {
                 }
                 s
             })
-            .unwrap_or(raw)
+            .unwrap_or_else(|| raw.to_string())
     } else {
-        raw
+        raw.to_string()
     }
 }
 

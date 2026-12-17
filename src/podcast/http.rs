@@ -10,6 +10,7 @@
 //! per-request header in `download`).
 
 use std::sync::LazyLock;
+use std::time::Duration;
 
 use reqwest::Client;
 
@@ -22,6 +23,10 @@ const DEFAULT_USER_AGENT: &str = concat!(
 static CLIENT: LazyLock<Client> = LazyLock::new(|| {
     Client::builder()
         .user_agent(DEFAULT_USER_AGENT)
+        .tcp_nodelay(true)
+        .pool_max_idle_per_host(8)
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(60))
         .build()
         .expect("failed to build reqwest client")
 });

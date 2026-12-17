@@ -5,9 +5,9 @@ use anyhow::{Result, bail};
 use tokio::sync::mpsc;
 
 use crate::podcast::{
-    Config, DownloadEvent, EpisodeInfo, EpisodeQuery, Podcast, SearchEntry, config_dir,
-    config_path, download_selected_episodes, fetch_episode_list, fetch_feed_metadata,
-    get_last_podcast_name, load_config, sanitize_filename, save_config,
+    Config, DownloadEvent, EpisodeInfo, EpisodeQuery, Podcast, config_dir, config_path,
+    download_selected_episodes, download_selected_episodes_with_targets, fetch_feed,
+    fetch_feed_metadata, get_last_podcast_name, load_config, sanitize_filename, save_config,
 };
 
 use super::args::*;
@@ -176,7 +176,7 @@ fn search_episodes<'a>(
     }
     Ok(episodes
         .iter()
-        .filter(|episode| query.matches(&SearchEntry::new(episode)))
+        .filter(|episode| query.matches_episode(episode))
         .collect())
 }
 
@@ -184,7 +184,8 @@ async fn podcast_episodes(args: EpisodesArgs) -> Result<()> {
     let (config, _) = load_config()?;
     let idx = resolve_podcast(&config, &args.podcast)?;
     let podcast = &config.podcasts[idx];
-    let episodes = fetch_episode_list(&podcast.feed_url).await?;
+    let fetched = fetch_feed(&podcast.feed_url, args.search.is_some()).await?;
+    let episodes = fetched.episodes;
     if episodes.is_empty() {
         println!("No episodes found for \"{}\".", podcast.name);
         return Ok(());
@@ -382,15 +383,16 @@ async fn run_download(args: DownloadArgs) -> Result<()> {
     let podcast = &config.podcasts[idx];
     let dir = config.download_dir_location.clone();
 
-    let episodes = if let Some(indices) = args.episodes {
-        indices
+    let (episodes, prefetched_targets) = if let Some(indices) = args.episodes {
+        (indices, None)
     } else if args.latest.is_some() || args.oldest.is_some() || args.all {
-        let feed_episodes = fetch_episode_list(&podcast.feed_url).await?;
+        let fetched = fetch_feed(&podcast.feed_url, false).await?;
+        let feed_episodes = fetched.episodes;
         if feed_episodes.is_empty() {
             bail!("No episodes found for \"{}\"", podcast.name);
         }
         let total = feed_episodes.len();
-        if args.all {
+        let selected = if args.all {
             feed_episodes.iter().map(|ep| ep.feed_index).collect()
         } else if let Some(n) = args.latest {
             feed_episodes
@@ -407,7 +409,8 @@ async fn run_download(args: DownloadArgs) -> Result<()> {
                 .collect()
         } else {
             vec![]
-        }
+        };
+        (selected, Some(fetched.targets))
     } else {
         bail!("Specify episodes with --episodes, --latest, --oldest, or --all");
     };
@@ -427,10 +430,23 @@ async fn run_download(args: DownloadArgs) -> Result<()> {
     let podcast_clone = podcast.clone();
 
     tokio::spawn(async move {
-        if let Err(e) = download_selected_episodes(&dir, &podcast_clone, episodes, tx.clone()).await
-        {
+        let result = match prefetched_targets {
+            Some(targets) => {
+                download_selected_episodes_with_targets(
+                    &dir,
+                    &podcast_clone,
+                    targets,
+                    episodes,
+                    tx.clone(),
+                )
+                .await
+            }
+            None => download_selected_episodes(&dir, &podcast_clone, episodes, tx.clone()).await,
+        };
+        if let Err(e) = result {
             let _ = tx.send(DownloadEvent::Error {
                 message: e.to_string(),
+                active_index: None,
             });
             let _ = tx.send(DownloadEvent::Finished);
         }
@@ -446,15 +462,16 @@ async fn run_download(args: DownloadArgs) -> Result<()> {
             } => {
                 println!("[{}/{}] Downloading: {}", index, total, episode_name);
             }
-            DownloadEvent::Completed { episode_name } => {
+            DownloadEvent::Completed { episode_name, .. } => {
                 println!("  Downloaded: {}", episode_name);
             }
-            DownloadEvent::Reencoding { episode_name } => {
+            DownloadEvent::Reencoding { episode_name, .. } => {
                 println!("  Re-encoding: {}", episode_name);
             }
             DownloadEvent::Converted {
                 episode_name,
                 effects,
+                ..
             } => {
                 println!(
                     "  {}: {}",
@@ -462,13 +479,14 @@ async fn run_download(args: DownloadArgs) -> Result<()> {
                     episode_name
                 );
             }
-            DownloadEvent::Tagged { episode_name } => {
+            DownloadEvent::ReencodeEnded { .. } => {}
+            DownloadEvent::Tagged { episode_name, .. } => {
                 println!("  Tagged: {}", episode_name);
             }
             DownloadEvent::Warning { message } => {
                 eprintln!("  Warning: {}", message);
             }
-            DownloadEvent::Error { message } => {
+            DownloadEvent::Error { message, .. } => {
                 eprintln!("  Error: {}", message);
                 had_error = true;
             }
