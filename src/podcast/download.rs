@@ -427,64 +427,66 @@ async fn process_episode(task: EpisodeTask) {
     let mut tagged_inline = false;
     if !ffmpeg_missing.load(Ordering::Relaxed)
         && let Some(reencode) = Reencode::plan(&podcast, container)
-        && let Ok(_reencode_permit) = reencode_sem.acquire_owned().await
-        && !ffmpeg_missing.load(Ordering::Relaxed)
     {
-        let mark = reencode.speed_mark().filter(|_| podcast.mark_speed);
-        let target = reencoded_path(&episode_add, mark.as_deref());
         drop(path_guard.take());
-        let _pair_guards = path_locks.lock_ordered(&episode_add, &target).await;
-        let title = tag_title(&podcast, feed_index, &episode_title, mark.as_deref());
-        let tag_args = FfmpegTagArgs::from_podcast(&podcast, &title);
-        let _ = tx.send(DownloadEvent::Reencoding {
-            episode_name: episode_title.clone(),
-            index: batch_index,
-        });
-        match convert_to_mp3(&episode_add, &target, reencode, &tag_args, idx).await {
-            Conversion::Converted { leftover } => {
-                if let Some(reason) = leftover {
+        if let Ok(_reencode_permit) = reencode_sem.acquire_owned().await
+            && !ffmpeg_missing.load(Ordering::Relaxed)
+        {
+            let mark = reencode.speed_mark().filter(|_| podcast.mark_speed);
+            let target = reencoded_path(&episode_add, mark.as_deref());
+            let _pair_guards = path_locks.lock_ordered(&episode_add, &target).await;
+            let title = tag_title(&podcast, feed_index, &episode_title, mark.as_deref());
+            let tag_args = FfmpegTagArgs::from_podcast(&podcast, &title);
+            let _ = tx.send(DownloadEvent::Reencoding {
+                episode_name: episode_title.clone(),
+                index: batch_index,
+            });
+            match convert_to_mp3(&episode_add, &target, reencode, &tag_args, idx).await {
+                Conversion::Converted { leftover } => {
+                    if let Some(reason) = leftover {
+                        let _ = tx.send(DownloadEvent::Warning {
+                            message: format!(
+                                "Converted episode {} to MP3 but could not delete the original {} — remove it by hand: {}",
+                                feed_index,
+                                episode_add.display(),
+                                reason
+                            ),
+                        });
+                    }
+                    episode_add = target;
+                    container = AudioContainer::Mp3;
+                    speed_mark = mark;
+                    tagged_inline = podcast.overwrite_tags || podcast.remove_images;
+                    let _ = tx.send(DownloadEvent::Converted {
+                        episode_name: episode_title.clone(),
+                        index: batch_index,
+                        effects: reencode.effects,
+                    });
+                }
+                Conversion::FfmpegMissing => {
+                    let _ = tx.send(DownloadEvent::ReencodeEnded {
+                        episode_name: episode_title.clone(),
+                        index: batch_index,
+                    });
+                    if !ffmpeg_missing.swap(true, Ordering::SeqCst) {
+                        let _ = tx.send(DownloadEvent::Warning {
+                            message: ffmpeg_missing_message(&podcast),
+                        });
+                    }
+                }
+                Conversion::Failed(reason) => {
+                    let _ = tx.send(DownloadEvent::ReencodeEnded {
+                        episode_name: episode_title.clone(),
+                        index: batch_index,
+                    });
                     let _ = tx.send(DownloadEvent::Warning {
                         message: format!(
-                            "Converted episode {} to MP3 but could not delete the original {} — remove it by hand: {}",
-                            feed_index,
-                            episode_add.display(),
+                            "Could not {} — kept the original file: {}",
+                            reencode.describe(feed_index),
                             reason
                         ),
                     });
                 }
-                episode_add = target;
-                container = AudioContainer::Mp3;
-                speed_mark = mark;
-                tagged_inline = podcast.overwrite_tags || podcast.remove_images;
-                let _ = tx.send(DownloadEvent::Converted {
-                    episode_name: episode_title.clone(),
-                    index: batch_index,
-                    effects: reencode.effects,
-                });
-            }
-            Conversion::FfmpegMissing => {
-                let _ = tx.send(DownloadEvent::ReencodeEnded {
-                    episode_name: episode_title.clone(),
-                    index: batch_index,
-                });
-                if !ffmpeg_missing.swap(true, Ordering::SeqCst) {
-                    let _ = tx.send(DownloadEvent::Warning {
-                        message: ffmpeg_missing_message(&podcast),
-                    });
-                }
-            }
-            Conversion::Failed(reason) => {
-                let _ = tx.send(DownloadEvent::ReencodeEnded {
-                    episode_name: episode_title.clone(),
-                    index: batch_index,
-                });
-                let _ = tx.send(DownloadEvent::Warning {
-                    message: format!(
-                        "Could not {} — kept the original file: {}",
-                        reencode.describe(feed_index),
-                        reason
-                    ),
-                });
             }
         }
     }

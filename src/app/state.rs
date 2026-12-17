@@ -629,9 +629,10 @@ impl App {
                 index,
                 total,
             } => {
-                self.download_progress.current_episode = episode_name;
-                self.download_progress.current_index =
-                    self.download_progress.current_index.max(index);
+                if index >= self.download_progress.current_index {
+                    self.download_progress.current_index = index;
+                    self.download_progress.current_episode = episode_name;
+                }
                 self.download_progress.total = total;
                 self.download_progress.in_flight_downloads.insert(index);
             }

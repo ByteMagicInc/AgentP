@@ -167,6 +167,14 @@ fn editing_ffmpeg_settings(app: &App) -> bool {
     }
 }
 
+/// Clear cached feeds and drop any in-flight episode fetch receiver so a late
+/// pre-refresh response cannot repopulate the cache.
+fn clear_feed_cache(app: &mut App, channels: &mut Channels) {
+    let (_tx, rx) = mpsc::unbounded_channel();
+    channels.episodes = rx;
+    app.feed_cache.clear();
+}
+
 fn dispatch_action(app: &mut App, action: Action, channels: &mut Channels) {
     match action {
         Action::ForceQuit => app.request_force_quit(),
@@ -191,7 +199,7 @@ fn dispatch_action(app: &mut App, action: Action, channels: &mut Channels) {
             }
         }
         Action::RefreshFeeds => {
-            app.feed_cache.clear();
+            clear_feed_cache(app, channels);
             app.latest_episodes = vec![None; app.config.podcasts.len()];
             channels.latest = spawn_latest_fetches(app);
         }
@@ -358,7 +366,7 @@ fn dispatch_action(app: &mut App, action: Action, channels: &mut Channels) {
         Action::EditorResetAll => app.podcast_editor_reset_all_defaults(),
         Action::EditorSave => {
             if app.podcast_editor_save().is_ok() {
-                app.feed_cache.clear();
+                clear_feed_cache(app, channels);
                 channels.latest = spawn_latest_fetches(app);
             }
         }
@@ -370,7 +378,7 @@ fn dispatch_action(app: &mut App, action: Action, channels: &mut Channels) {
                 if app.podcast_editor.quit_pending {
                     app.should_quit = true;
                 } else {
-                    app.feed_cache.clear();
+                    clear_feed_cache(app, channels);
                     channels.latest = spawn_latest_fetches(app);
                 }
             }
@@ -482,7 +490,7 @@ fn handle_key(app: &mut App, key: KeyEvent, channels: &mut Channels) -> bool {
         }
         if let Ok((new_config, _)) = podcast::load_config() {
             app.config = new_config;
-            app.feed_cache.clear();
+            clear_feed_cache(app, channels);
             app.latest_episodes = vec![None; app.config.podcasts.len()];
             app.podcast_list_state = ratatui::widgets::ListState::default().with_selected(Some(0));
             channels.latest = spawn_latest_fetches(app);

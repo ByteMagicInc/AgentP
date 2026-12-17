@@ -108,8 +108,9 @@ fn is_plain_name(raw: &[u8], expected: &[u8]) -> bool {
     raw == expected
 }
 
-/// XML namespace prefixes tracked from `xmlns:*` attributes on `<rss>`,
-/// `<rdf:RDF>`, and `<channel>`, defaulting to `itunes` and `content`.
+/// XML namespace prefixes tracked from `xmlns:*` attributes on enclosing RSS
+/// elements, defaulting to `itunes` and `content`.
+#[derive(Clone)]
 struct Namespaces {
     itunes_prefixes: Vec<Vec<u8>>,
     content_prefixes: Vec<Vec<u8>>,
@@ -154,6 +155,23 @@ impl Namespaces {
                 self.content_prefixes.push(prefix.to_vec());
             }
         }
+    }
+
+    fn with_tag<'a>(
+        &'a self,
+        tag: &BytesStart<'_>,
+        reader: &Reader<&[u8]>,
+    ) -> std::borrow::Cow<'a, Self> {
+        let has_xmlns = tag
+            .attributes()
+            .flatten()
+            .any(|attr| attr.key.as_ref().starts_with(b"xmlns:"));
+        if !has_xmlns {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        let mut scoped = self.clone();
+        scoped.record(tag, reader);
+        std::borrow::Cow::Owned(scoped)
     }
 
     fn is_itunes(&self, raw: &[u8], local: &[u8]) -> bool {
@@ -291,8 +309,9 @@ impl From<anyhow::Error> for ScanError {
 }
 
 /// Parse channel-level metadata (`<title>`, `<itunes:author>`, `<managingEditor>`)
-/// from a complete or prefix RSS buffer. Stops at the first `<item>` once the
-/// channel title has been seen, or at `</channel>`.
+/// from a complete or prefix RSS buffer. Stops early once both channel title and
+/// `itunes:author` have been seen; otherwise scans to `</channel>` so a late
+/// author element placed after `<item>` is not missed.
 fn scan_channel_metadata(bytes: &[u8], eof: bool) -> Result<ScanOutcome<FeedMetadata>> {
     match scan_channel_metadata_inner(bytes, eof) {
         Ok(outcome) => Ok(outcome),
@@ -340,18 +359,31 @@ fn scan_channel_metadata_inner(
                         skip_element(&mut reader)?;
                     }
                 } else if is_plain_name(raw, b"item") {
-                    if title.is_some() {
-                        let author = itunes_author.or(managing_editor).unwrap_or_default();
+                    if title.is_some() && itunes_author.is_some() {
                         return Ok(ScanOutcome::Found(FeedMetadata {
                             title: title.unwrap_or_default(),
-                            author,
+                            author: itunes_author.unwrap_or_default(),
                         }));
                     }
                     skip_element(&mut reader)?;
                 } else if is_plain_name(raw, b"title") && title.is_none() {
                     title = read_element_text(&mut reader)?;
-                } else if namespaces.is_itunes(raw, b"author") && itunes_author.is_none() {
+                    if title.is_some() && itunes_author.is_some() {
+                        return Ok(ScanOutcome::Found(FeedMetadata {
+                            title: title.unwrap_or_default(),
+                            author: itunes_author.unwrap_or_default(),
+                        }));
+                    }
+                } else if namespaces.with_tag(&e, &reader).is_itunes(raw, b"author")
+                    && itunes_author.is_none()
+                {
                     itunes_author = read_element_text(&mut reader)?;
+                    if title.is_some() && itunes_author.is_some() {
+                        return Ok(ScanOutcome::Found(FeedMetadata {
+                            title: title.unwrap_or_default(),
+                            author: itunes_author.unwrap_or_default(),
+                        }));
+                    }
                 } else if is_plain_name(raw, b"managingEditor") && managing_editor.is_none() {
                     managing_editor = read_element_text(&mut reader)?;
                 } else {
@@ -531,18 +563,27 @@ struct RawItem {
     description: String,
 }
 
-/// Parse every `<item>` in an RSS feed in one pass. Requires the channel (or
-/// RDF root) to close cleanly so a truncated response cannot silently shift
-/// episode numbers. When `include_descriptions` is false, `<description>`,
-/// `<itunes:summary>`, and `<content:encoded>` are skipped without decoding or
-/// HTML stripping.
+/// Enclosing root element kind seen by [`parse_feed_items`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FeedRoot {
+    None,
+    Rss,
+    Rdf,
+    BareChannel,
+}
+
+/// Parse every `<item>` in an RSS feed in one pass. Requires the enclosing root
+/// element (`</rss>`, `</rdf:RDF>`, or bare `</channel>`) to close cleanly so a
+/// truncated response cannot silently shift episode numbers. When
+/// `include_descriptions` is false, `<description>`, `<itunes:summary>`, and
+/// `<content:encoded>` are skipped without decoding or HTML stripping.
 fn parse_feed_items(bytes: &[u8], include_descriptions: bool) -> Result<Vec<RawItem>> {
     let mut reader = Reader::from_reader(bytes);
     let mut namespaces = Namespaces::default();
-    let mut in_rss = false;
-    let mut is_rdf = false;
+    let mut root = FeedRoot::None;
     let mut in_channel = false;
     let mut saw_channel = false;
+    let mut closed_channel = false;
     let mut closed_feed = false;
     let mut items = Vec::new();
 
@@ -551,17 +592,16 @@ fn parse_feed_items(bytes: &[u8], include_descriptions: bool) -> Result<Vec<RawI
             Ok(Event::Start(e)) => {
                 let name = e.name();
                 let raw = name.as_ref();
-                if !in_rss {
+                if root == FeedRoot::None {
                     if is_plain_name(raw, b"rss") {
                         namespaces.record(&e, &reader);
-                        in_rss = true;
+                        root = FeedRoot::Rss;
                     } else if is_local_name(raw, b"RDF") {
                         namespaces.record(&e, &reader);
-                        in_rss = true;
-                        is_rdf = true;
+                        root = FeedRoot::Rdf;
                     } else if is_plain_name(raw, b"channel") {
                         namespaces.record(&e, &reader);
-                        in_rss = true;
+                        root = FeedRoot::BareChannel;
                         in_channel = true;
                         saw_channel = true;
                     } else {
@@ -572,33 +612,27 @@ fn parse_feed_items(bytes: &[u8], include_descriptions: bool) -> Result<Vec<RawI
                         namespaces.record(&e, &reader);
                         in_channel = true;
                         saw_channel = true;
-                    } else if is_rdf && saw_channel && is_plain_name(raw, b"item") {
-                        items.push(parse_one_item(
-                            &mut reader,
-                            &namespaces,
-                            include_descriptions,
-                        )?);
+                    } else if root == FeedRoot::Rdf && saw_channel && is_plain_name(raw, b"item") {
+                        let item_ns = namespaces.with_tag(&e, &reader);
+                        items.push(parse_one_item(&mut reader, &item_ns, include_descriptions)?);
                     } else {
                         skip_element(&mut reader)?;
                     }
                 } else if is_plain_name(raw, b"item") {
-                    items.push(parse_one_item(
-                        &mut reader,
-                        &namespaces,
-                        include_descriptions,
-                    )?);
+                    let item_ns = namespaces.with_tag(&e, &reader);
+                    items.push(parse_one_item(&mut reader, &item_ns, include_descriptions)?);
                 } else {
                     skip_element(&mut reader)?;
                 }
             }
             Ok(Event::Empty(e)) => {
-                if !in_rss {
+                if root == FeedRoot::None {
                     if !is_plain_name(e.name().as_ref(), b"rss")
                         && !is_local_name(e.name().as_ref(), b"RDF")
                     {
                         bail!("unexpected empty root element");
                     }
-                } else if (in_channel || (is_rdf && saw_channel))
+                } else if (in_channel || (root == FeedRoot::Rdf && saw_channel))
                     && is_plain_name(e.name().as_ref(), b"item")
                 {
                     items.push(RawItem {
@@ -613,10 +647,14 @@ fn parse_feed_items(bytes: &[u8], include_descriptions: bool) -> Result<Vec<RawI
                 let raw = e.name();
                 if in_channel && is_plain_name(raw.as_ref(), b"channel") {
                     in_channel = false;
-                    if !is_rdf {
+                    closed_channel = true;
+                    if root == FeedRoot::BareChannel {
                         closed_feed = true;
                     }
-                } else if is_rdf && is_local_name(raw.as_ref(), b"RDF") {
+                } else if closed_channel
+                    && ((root == FeedRoot::Rss && is_plain_name(raw.as_ref(), b"rss"))
+                        || (root == FeedRoot::Rdf && is_local_name(raw.as_ref(), b"RDF")))
+                {
                     closed_feed = true;
                 }
             }
@@ -630,7 +668,7 @@ fn parse_feed_items(bytes: &[u8], include_descriptions: bool) -> Result<Vec<RawI
         bail!("missing <channel> element");
     }
     if !closed_feed {
-        bail!("truncated RSS feed (unclosed channel)");
+        bail!("truncated RSS feed (unclosed root element)");
     }
 
     Ok(items)
@@ -674,7 +712,7 @@ fn parse_one_item(
                     }
                 } else if include_descriptions
                     && desc_text.is_none()
-                    && namespaces.is_itunes(raw, b"summary")
+                    && namespaces.with_tag(&e, reader).is_itunes(raw, b"summary")
                 {
                     if let Some(raw_html) = read_element_text(reader)?
                         && summary_text.is_none()
@@ -687,7 +725,7 @@ fn parse_one_item(
                 } else if include_descriptions
                     && desc_text.is_none()
                     && summary_text.is_none()
-                    && namespaces.is_content_encoded(raw)
+                    && namespaces.with_tag(&e, reader).is_content_encoded(raw)
                 {
                     if let Some(raw_html) = read_element_text(reader)?
                         && content_text.is_none()
@@ -1348,6 +1386,9 @@ mod tests {
 
         let truncated = r#"<?xml version="1.0"?><rss version="2.0"><channel><title>Show</title><item><title>Ep 1</title></item>"#;
         assert!(parse_feed_items(truncated.as_bytes(), false).is_err());
+
+        let missing_rss_close = r#"<?xml version="1.0"?><rss version="2.0"><channel><title>Show</title><item><title>Ep 1</title></item></channel>"#;
+        assert!(parse_feed_items(missing_rss_close.as_bytes(), false).is_err());
     }
 
     #[test]
@@ -1359,5 +1400,17 @@ mod tests {
         }
         let items = parse_feed_items(xml.as_bytes(), true).unwrap();
         assert_eq!(items[0].description, "Body");
+
+        let item_scoped = r#"<?xml version="1.0"?><rss version="2.0"><channel><title>Show</title><item xmlns:c="http://purl.org/rss/1.0/modules/content/"><title>Ep 2</title><c:encoded>&lt;p&gt;Item Body&lt;/p&gt;</c:encoded></item><item><title>Ep 1</title><c:encoded>&lt;p&gt;Leaked&lt;/p&gt;</c:encoded></item><itunes:author>Late Host</itunes:author></channel></rss>"#;
+        match scan_channel_metadata(item_scoped.as_bytes(), true).unwrap() {
+            ScanOutcome::Found(meta) => {
+                assert_eq!(meta.title, "Show");
+                assert_eq!(meta.author, "Late Host");
+            }
+            ScanOutcome::NeedMore => panic!("expected late metadata"),
+        }
+        let scoped_items = parse_feed_items(item_scoped.as_bytes(), true).unwrap();
+        assert_eq!(scoped_items[0].description, "Item Body");
+        assert_eq!(scoped_items[1].description, "");
     }
 }

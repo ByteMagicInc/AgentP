@@ -8,7 +8,7 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
-- AgentP reuses HTTP connections and accepts gzip, Brotli, and deflate compression. It parses RSS feeds as they arrive. Latest-episode checks stop after the first item. Once AgentP finds the channel title, metadata checks stop at the first item or the end of the channel.
+- AgentP reuses HTTP connections and accepts gzip, Brotli, and deflate compression. It parses RSS feeds as they arrive. Latest-episode checks stop after the first item, and metadata checks stop once AgentP finds both the channel title and author or reaches the end of the channel.
 - AgentP downloads up to 6 episodes at once and streams audio to disk. It can update MP3 ID3 tags as it writes the file.
 - AgentP runs up to 12 ffmpeg jobs in parallel, leaving at least one CPU core free when possible. Each job applies tag and artwork settings as it re-encodes the audio.
 - Downloads reuse the feed already loaded for episode selection. The TUI caches episode lists for 5 minutes. Press `r` on the podcast list to refresh them sooner.

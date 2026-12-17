@@ -186,11 +186,10 @@ pub(super) fn draw_download_progress(frame: &mut Frame, app: &mut App) {
         )
     } else if progress.active_downloads() > 1 {
         format!(
-            "{}/{}  Downloading {} episodes ({})",
+            "{}/{}  Downloading {} episodes",
             progress.completed.len(),
             progress.total,
-            progress.active_downloads(),
-            progress.current_episode
+            progress.active_downloads()
         )
     } else if !progress.current_episode.is_empty() {
         format!(
@@ -442,5 +441,59 @@ mod tests {
 
         let items = visible_completed_items(&progress, 5, 70);
         assert_eq!(items.len(), 5);
+    }
+
+    #[test]
+    fn multi_episode_gauge_labels_reflect_concurrent_downloads_and_reencodes() {
+        let mut app = test_app_one_podcast();
+        app.start_download();
+        app.handle_download_event(DownloadEvent::Started {
+            episode_name: "Ep 2".into(),
+            index: 2,
+            total: 3,
+        });
+        app.handle_download_event(DownloadEvent::Started {
+            episode_name: "Ep 1".into(),
+            index: 1,
+            total: 3,
+        });
+
+        let downloading_screen = download_rows(&mut app, 80, 14).join("\n");
+        assert!(
+            downloading_screen.contains("0/3  Downloading 2 episodes"),
+            "{downloading_screen}"
+        );
+        assert!(
+            !downloading_screen.contains("Downloading 2 episodes ("),
+            "{downloading_screen}"
+        );
+
+        app.handle_download_event(DownloadEvent::Completed {
+            episode_name: "Ep 1".into(),
+            index: 1,
+        });
+        app.handle_download_event(DownloadEvent::Reencoding {
+            episode_name: "Ep 1".into(),
+            index: 1,
+        });
+        let one_reencode_screen = download_rows(&mut app, 80, 14).join("\n");
+        assert!(
+            one_reencode_screen.contains("2/3  Re-encoding: Ep 1"),
+            "{one_reencode_screen}"
+        );
+
+        app.handle_download_event(DownloadEvent::Completed {
+            episode_name: "Ep 2".into(),
+            index: 2,
+        });
+        app.handle_download_event(DownloadEvent::Reencoding {
+            episode_name: "Ep 2".into(),
+            index: 2,
+        });
+        let two_reencodes_screen = download_rows(&mut app, 80, 14).join("\n");
+        assert!(
+            two_reencodes_screen.contains("2/3  Re-encoding 2 episodes"),
+            "{two_reencodes_screen}"
+        );
     }
 }
