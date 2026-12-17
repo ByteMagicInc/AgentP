@@ -137,21 +137,14 @@ impl Namespaces {
             else {
                 continue;
             };
+            self.itunes_prefixes
+                .retain(|p| !p.eq_ignore_ascii_case(prefix));
+            self.content_prefixes
+                .retain(|p| !p.eq_ignore_ascii_case(prefix));
             let lower = uri.to_ascii_lowercase();
             if lower.contains("itunes.com/dtds/podcast") {
-                if !self
-                    .itunes_prefixes
-                    .iter()
-                    .any(|p| p.eq_ignore_ascii_case(prefix))
-                {
-                    self.itunes_prefixes.push(prefix.to_vec());
-                }
-            } else if lower.contains("modules/content")
-                && !self
-                    .content_prefixes
-                    .iter()
-                    .any(|p| p.eq_ignore_ascii_case(prefix))
-            {
+                self.itunes_prefixes.push(prefix.to_vec());
+            } else if lower.contains("modules/content") {
                 self.content_prefixes.push(prefix.to_vec());
             }
         }
@@ -1412,5 +1405,9 @@ mod tests {
         let scoped_items = parse_feed_items(item_scoped.as_bytes(), true).unwrap();
         assert_eq!(scoped_items[0].description, "Item Body");
         assert_eq!(scoped_items[1].description, "");
+
+        let shadowed = r#"<?xml version="1.0"?><rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/"><channel><title>Show</title><item xmlns:content="https://example.com/custom"><title>Ep 1</title><content:encoded>&lt;p&gt;Shadowed&lt;/p&gt;</content:encoded></item></channel></rss>"#;
+        let shadowed_items = parse_feed_items(shadowed.as_bytes(), true).unwrap();
+        assert_eq!(shadowed_items[0].description, "");
     }
 }

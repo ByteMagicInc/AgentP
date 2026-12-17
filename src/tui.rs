@@ -167,12 +167,35 @@ fn editing_ffmpeg_settings(app: &App) -> bool {
     }
 }
 
+/// Spawn a background fetch for one podcast's full episode list.
+fn spawn_episode_fetch(
+    feed_url: String,
+) -> mpsc::UnboundedReceiver<(String, Result<podcast::FetchedFeed, String>)> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let result = fetch_feed(&feed_url, true).await.map_err(|e| e.to_string());
+        let _ = tx.send((feed_url, result));
+    });
+    rx
+}
+
 /// Clear cached feeds and drop any in-flight episode fetch receiver so a late
-/// pre-refresh response cannot repopulate the cache.
+/// pre-refresh response cannot repopulate the cache. If the episode screen is
+/// actively loading, restarts its fetch so it never stalls.
 fn clear_feed_cache(app: &mut App, channels: &mut Channels) {
-    let (_tx, rx) = mpsc::unbounded_channel();
-    channels.episodes = rx;
     app.feed_cache.clear();
+    if app.screen == Screen::EpisodeSelect && app.loading_episodes {
+        if let Some(podcast) = app.config.podcasts.get(app.selected_podcast_index()) {
+            channels.episodes = spawn_episode_fetch(podcast.feed_url.clone());
+        } else {
+            let (_tx, rx) = mpsc::unbounded_channel();
+            channels.episodes = rx;
+            app.loading_episodes = false;
+        }
+    } else {
+        let (_tx, rx) = mpsc::unbounded_channel();
+        channels.episodes = rx;
+    }
 }
 
 fn dispatch_action(app: &mut App, action: Action, channels: &mut Channels) {
@@ -249,12 +272,7 @@ fn dispatch_action(app: &mut App, action: Action, channels: &mut Channels) {
                     channels.episodes = rx;
                     app.set_fetched_feed(cached);
                 } else {
-                    let (tx, rx) = mpsc::unbounded_channel();
-                    channels.episodes = rx;
-                    tokio::spawn(async move {
-                        let result = fetch_feed(&feed_url, true).await.map_err(|e| e.to_string());
-                        let _ = tx.send((feed_url, result));
-                    });
+                    channels.episodes = spawn_episode_fetch(feed_url);
                 }
             }
         }
