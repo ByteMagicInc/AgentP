@@ -148,8 +148,8 @@ pub struct TransferGate {
     slots: Arc<Semaphore>,
     capacity: u32,
     state: Mutex<GateState>,
-    /// Wakes waiting tasks when the batch is paused or stopped, so none sleeps on for a
-    /// reason that no longer holds.
+    /// Wakes waiting tasks when the batch is paused or stopped or its quota changes, so
+    /// none sleeps on for a reason that no longer holds.
     changed: Notify,
 }
 
@@ -280,6 +280,7 @@ impl TransferGate {
         state.unanswered -= 1;
         if let Some(quota) = headers.and_then(|headers| Quota::from_headers(headers, Utc::now())) {
             state.record_quota(quota, Instant::now());
+            self.changed.notify_waiters();
         }
     }
 
@@ -443,6 +444,29 @@ mod tests {
             Ok(DownloadEvent::QuotaReached { .. })
         ));
         assert!(matches!(rx.try_recv(), Ok(DownloadEvent::QuotaReset)));
+    }
+
+    #[tokio::test]
+    async fn a_response_that_frees_a_request_wakes_the_task_held_for_it() {
+        let gate = gate();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        for _ in 0..2 {
+            drop(begin(&gate, &tx).await.unwrap());
+        }
+        let answer = |quota| gate.end_request(Some(&headers(&[("ratelimit", quota)])));
+        answer("default;a=1;w=60");
+
+        let (held, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(begin(&gate, &tx), async {
+                while !gate.state().hold_reported {
+                    tokio::task::yield_now().await;
+                }
+                answer("default;a=2;w=60");
+            })
+        })
+        .await
+        .expect("the held task must not wait for the reset");
+        assert!(held.is_ok());
     }
 
     #[tokio::test]
