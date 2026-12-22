@@ -2,8 +2,8 @@
 //!
 //! Three forms are in use, and [`Quota::from_headers`] takes any of them:
 //!
-//! - `RateLimit: "default";r=50;t=30`, the current IETF draft, and
-//!   `RateLimit: limit=100, remaining=50, reset=30`, its draft 07
+//! - `RateLimit: default;a=50;w=30`, IETF draft 12; `"default";r=50;t=30`, the drafts
+//!   just before it; and `limit=100, remaining=50, reset=30`, draft 07
 //! - `RateLimit-Remaining` with `RateLimit-Reset`, the earlier drafts
 //! - `X-RateLimit-Remaining` or `X-Rate-Limit-Remaining` with the matching `Reset`,
 //!   never standardised, whose reset may be seconds from now or a Unix timestamp
@@ -13,7 +13,7 @@
 
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDateTime, Utc};
 use reqwest::header::HeaderMap;
 
 /// Numbers from here up are Unix timestamps rather than seconds from now, and from
@@ -77,11 +77,15 @@ impl Quota {
         value
             .split(',')
             .filter_map(|item| {
-                Self::parse(
-                    &parameter(item, ';', "r")?,
-                    &parameter(item, ';', "t")?,
-                    now,
-                )
+                [("a", "w"), ("r", "t")]
+                    .iter()
+                    .find_map(|(remaining, reset)| {
+                        Self::parse(
+                            &parameter(item, ';', remaining)?,
+                            &parameter(item, ';', reset)?,
+                            now,
+                        )
+                    })
             })
             .collect()
     }
@@ -95,9 +99,23 @@ pub fn parse_wait(value: &str, now: DateTime<Utc>) -> Option<Duration> {
         Ok(number) if number >= FIRST_MILLIS_TIMESTAMP => DateTime::from_timestamp_millis(number)?,
         Ok(number) if number >= FIRST_TIMESTAMP => DateTime::from_timestamp(number, 0)?,
         Ok(seconds) => return u64::try_from(seconds).ok().map(Duration::from_secs),
-        Err(_) => DateTime::parse_from_rfc2822(value).ok()?.to_utc(),
+        Err(_) => parse_http_date(value)?,
     };
     Some((until - now).to_std().unwrap_or_default())
+}
+
+/// Parse an HTTP date in the current form or either obsolete one (RFC 850 and
+/// `asctime`), which RFC 9110 requires recipients to accept.
+fn parse_http_date(value: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc2822(value)
+        .map(|date| date.to_utc())
+        .ok()
+        .or_else(|| {
+            ["%A, %d-%b-%y %H:%M:%S GMT", "%a %b %e %H:%M:%S %Y"]
+                .iter()
+                .find_map(|form| NaiveDateTime::parse_from_str(value, form).ok())
+                .map(|date| date.and_utc())
+        })
 }
 
 #[cfg(test)]
@@ -125,6 +143,7 @@ mod tests {
         let timestamp = (now().timestamp() + 90).to_string();
         let millis = (now().timestamp_millis() + 90_000).to_string();
 
+        assert_eq!(read(&[("ratelimit", "default;a=50;w=30")]), Some((50, 30)));
         assert_eq!(
             read(&[("ratelimit", r#""default";r=50;t=30"#)]),
             Some((50, 30))
@@ -186,6 +205,8 @@ mod tests {
 
         assert_eq!(wait(" 45 "), Some(45));
         assert_eq!(wait("Mon, 21 Dec 2026 10:01:30 GMT"), Some(90));
+        assert_eq!(wait("Monday, 21-Dec-26 10:01:30 GMT"), Some(90));
+        assert_eq!(wait("Mon Dec 21 10:01:30 2026"), Some(90));
         assert_eq!(wait("Mon, 21 Dec 2026 09:00:00 GMT"), Some(0));
         assert_eq!(wait("-5"), None);
         assert_eq!(wait("soon"), None);

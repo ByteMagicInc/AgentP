@@ -446,7 +446,7 @@ impl From<f64> for SimultaneousDownloads {
         if !value.is_finite() {
             return Self::default();
         }
-        Self(value.clamp(Self::MIN.0.into(), Self::MAX.0.into()) as u8)
+        Self(value.round().clamp(Self::MIN.0.into(), Self::MAX.0.into()) as u8)
     }
 }
 
@@ -702,6 +702,7 @@ mod tests {
         assert_eq!(load(r#", "simultaneous_downloads": 0"#), 1);
         assert_eq!(load(r#", "simultaneous_downloads": -4"#), 1);
         assert_eq!(load(r#", "simultaneous_downloads": 6"#), 6);
+        assert_eq!(load(r#", "simultaneous_downloads": 2.9"#), 3);
         assert_eq!(load(r#", "simultaneous_downloads": 500"#), 30);
     }
 

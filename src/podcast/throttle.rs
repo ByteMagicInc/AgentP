@@ -13,7 +13,7 @@ use std::time::Duration;
 use chrono::Utc;
 use reqwest::StatusCode;
 use reqwest::header::{HeaderMap, RETRY_AFTER};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::time::Instant;
 
 use super::data::{DownloadEvent, SimultaneousDownloads};
@@ -25,6 +25,10 @@ pub const MAX_RATE_LIMIT_RETRIES: u32 = 5;
 /// Longest wait the batch sits through. A host asking for more is not retried,
 /// because an earlier request would only be refused again.
 pub const MAX_RATE_LIMIT_WAIT: Duration = Duration::from_secs(5 * 60);
+
+/// How much later two responses may put the reset of one quota window. Hosts round it
+/// to whole seconds and responses take a moment to arrive.
+const SAME_WINDOW_SLACK: Duration = Duration::from_secs(2);
 
 /// Whether the response is a host asking for fewer requests: a 429, or a 503 that
 /// names a wait in `Retry-After`. A bare 503 may be one broken file, which must not slow
@@ -58,6 +62,20 @@ fn retry_after(headers: &HeaderMap) -> Option<Duration> {
 struct Allowance {
     remaining: u64,
     resets_at: Instant,
+    /// The lowest count the host has reported in this window, which marks the newest
+    /// response seen: responses can arrive out of order.
+    lowest_reported: u64,
+}
+
+/// What a task about to send a request must do first.
+enum Turn {
+    Send,
+    /// Hold until the quota resets at this moment.
+    Hold(Instant),
+    /// Give way to the batch's rate-limit pause.
+    Readmit,
+    /// Give up: the batch has stopped sending requests.
+    Refused(String),
 }
 
 #[derive(Default)]
@@ -88,6 +106,36 @@ impl GateState {
         self.unanswered += 1;
         Ok(())
     }
+
+    /// Take in the quota of a response that just arrived. A count above the lowest one
+    /// of the same window is older news, and only tells that its own request, held back
+    /// as possibly uncounted, was counted after all.
+    fn record_quota(&mut self, quota: Quota, now: Instant) {
+        if quota.resets_in > MAX_RATE_LIMIT_WAIT {
+            self.allowance = None;
+            return;
+        }
+        let resets_at = now + quota.resets_in;
+        let remaining = quota.remaining.saturating_sub(self.unanswered);
+        match &mut self.allowance {
+            Some(current)
+                if current.resets_at > now
+                    && resets_at <= current.resets_at + SAME_WINDOW_SLACK
+                    && quota.remaining > current.lowest_reported =>
+            {
+                current.remaining = (current.remaining + 1)
+                    .min(current.lowest_reported)
+                    .min(remaining);
+            }
+            allowance => {
+                *allowance = Some(Allowance {
+                    remaining,
+                    resets_at,
+                    lowest_reported: quota.remaining,
+                });
+            }
+        }
+    }
 }
 
 /// Admits a batch's audio transfers, several at a time until the host rate
@@ -100,6 +148,9 @@ pub struct TransferGate {
     slots: Arc<Semaphore>,
     capacity: u32,
     state: Mutex<GateState>,
+    /// Wakes waiting tasks when the batch is paused or stopped, so none sleeps on for a
+    /// reason that no longer holds.
+    changed: Notify,
 }
 
 impl TransferGate {
@@ -109,6 +160,7 @@ impl TransferGate {
             slots: Arc::new(Semaphore::new(capacity as usize)),
             capacity,
             state: Mutex::default(),
+            changed: Notify::new(),
         }
     }
 
@@ -141,50 +193,83 @@ impl TransferGate {
         permit
     }
 
+    /// Wait until the batch's pause is over, or the batch has stopped.
     async fn wait_out_pause(&self) {
-        let resume_at = self.state().resume_at;
-        if let Some(resume_at) = resume_at {
-            tokio::time::sleep_until(resume_at).await;
+        loop {
+            let changed = self.changed.notified();
+            let resume_at = {
+                let state = self.state();
+                state.resume_at.filter(|_| state.refusal.is_none())
+            };
+            match resume_at {
+                Some(resume_at) if resume_at > Instant::now() => tokio::select! {
+                    () = tokio::time::sleep_until(resume_at) => {}
+                    () = changed => {}
+                },
+                _ => return,
+            }
         }
     }
 
-    /// Wait until the host's quota allows another request and count it. Fails with
-    /// the reason once the batch has stopped sending requests.
+    /// Wait until the host allows another request and count it. Returns the permit to
+    /// go on holding, which is traded for a turn alone if the batch is rate limited
+    /// meanwhile. Fails with the reason once the batch has stopped sending requests.
     pub async fn begin_request(
         &self,
+        mut permit: OwnedSemaphorePermit,
         tx: &mpsc::UnboundedSender<DownloadEvent>,
-    ) -> Result<(), String> {
+    ) -> Result<OwnedSemaphorePermit, String> {
         let mut reporting = false;
         loop {
-            let now = Instant::now();
-            let resets_at = {
-                let mut state = self.state();
-                let turn = match &state.refusal {
-                    Some(reason) => Err(reason.clone()),
-                    None => Ok(state.take_request(now)),
-                };
-                match turn {
-                    Ok(Err(resets_at)) => {
-                        if !state.hold_reported {
-                            state.hold_reported = true;
-                            reporting = true;
-                            let _ = tx.send(DownloadEvent::QuotaReached {
-                                wait: resets_at - now,
-                            });
-                        }
-                        resets_at
-                    }
-                    ended => {
-                        if reporting {
-                            state.hold_reported = false;
-                            let _ = tx.send(DownloadEvent::QuotaReset);
-                        }
-                        return ended.map(|_| ());
-                    }
-                }
-            };
-            tokio::time::sleep_until(resets_at).await;
+            let changed = self.changed.notified();
+            let turn = self.next_turn(&permit, &mut reporting, tx);
+            match turn {
+                Turn::Send => return Ok(permit),
+                Turn::Refused(reason) => return Err(reason),
+                Turn::Readmit => permit = self.readmit(permit).await,
+                Turn::Hold(resets_at) => tokio::select! {
+                    () = tokio::time::sleep_until(resets_at) => {}
+                    () = changed => {}
+                },
+            }
         }
+    }
+
+    /// Decide what the holder of `permit` does next, counting its request if it may
+    /// send. `reporting` is whether that task is the one that told the user about the
+    /// current quota hold, and so the one that says when it ends.
+    fn next_turn(
+        &self,
+        permit: &OwnedSemaphorePermit,
+        reporting: &mut bool,
+        tx: &mpsc::UnboundedSender<DownloadEvent>,
+    ) -> Turn {
+        let now = Instant::now();
+        let mut state = self.state();
+        let paused = state.resume_at.is_some_and(|resume_at| resume_at > now);
+        let turn = if let Some(reason) = &state.refusal {
+            Turn::Refused(reason.clone())
+        } else if state.rate_limited && (paused || !self.is_alone(permit)) {
+            Turn::Readmit
+        } else {
+            match state.take_request(now) {
+                Ok(()) => Turn::Send,
+                Err(resets_at) => Turn::Hold(resets_at),
+            }
+        };
+        if let Turn::Hold(resets_at) = turn {
+            if !state.hold_reported {
+                state.hold_reported = true;
+                *reporting = true;
+                let _ = tx.send(DownloadEvent::QuotaReached {
+                    wait: resets_at - now,
+                });
+            }
+        } else if std::mem::take(reporting) {
+            state.hold_reported = false;
+            let _ = tx.send(DownloadEvent::QuotaReset);
+        }
+        turn
     }
 
     /// Record that a request was answered, with its headers, or failed. A quota that
@@ -194,10 +279,7 @@ impl TransferGate {
         let mut state = self.state();
         state.unanswered -= 1;
         if let Some(quota) = headers.and_then(|headers| Quota::from_headers(headers, Utc::now())) {
-            state.allowance = (quota.resets_in <= MAX_RATE_LIMIT_WAIT).then(|| Allowance {
-                remaining: quota.remaining.saturating_sub(state.unanswered),
-                resets_at: Instant::now() + quota.resets_in,
-            });
+            state.record_quota(quota, Instant::now());
         }
     }
 
@@ -211,6 +293,7 @@ impl TransferGate {
         let first = !std::mem::replace(&mut state.rate_limited, true);
         state.allowance = None;
         state.resume_at = state.resume_at.max(Some(resume_at));
+        self.changed.notify_waiters();
         first || self.is_alone(permit)
     }
 
@@ -233,6 +316,7 @@ impl TransferGate {
     /// episode reports.
     pub fn refuse(&self, reason: String) {
         self.state().refusal.get_or_insert(reason);
+        self.changed.notify_waiters();
     }
 }
 
@@ -249,6 +333,14 @@ mod tests {
 
     fn gate() -> TransferGate {
         TransferGate::new(SimultaneousDownloads::default())
+    }
+
+    /// Admit a task and take it as far as sending its request.
+    async fn begin(
+        gate: &TransferGate,
+        tx: &mpsc::UnboundedSender<DownloadEvent>,
+    ) -> Result<OwnedSemaphorePermit, String> {
+        gate.begin_request(gate.admit().await, tx).await
     }
 
     #[test]
@@ -285,7 +377,7 @@ mod tests {
         let gate = gate();
         let (tx, _rx) = mpsc::unbounded_channel();
         for _ in 0..3 {
-            gate.begin_request(&tx).await.unwrap();
+            drop(begin(&gate, &tx).await.unwrap());
         }
         gate.end_request(Some(&headers(&[("ratelimit", r#""default";r=3;t=60"#)])));
 
@@ -300,13 +392,82 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_response_arriving_late_does_not_raise_the_allowance() {
+        let gate = gate();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        for _ in 0..3 {
+            drop(begin(&gate, &tx).await.unwrap());
+        }
+        let answer = |quota| gate.end_request(Some(&headers(&[("ratelimit", quota)])));
+        let remaining = || gate.state().allowance.as_ref().unwrap().remaining;
+
+        answer("default;a=2;w=60");
+        assert_eq!(remaining(), 0, "two requests may still be uncounted");
+        answer("default;a=4;w=60");
+        assert_eq!(remaining(), 1);
+        answer("default;a=3;w=60");
+        assert_eq!(remaining(), 2, "the host's newest count, not its oldest");
+    }
+
+    #[tokio::test]
+    async fn a_new_window_replaces_the_allowance() {
+        let gate = gate();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        for quota in ["default;a=1;w=10", "default;a=50;w=60"] {
+            drop(begin(&gate, &tx).await.unwrap());
+            gate.end_request(Some(&headers(&[("ratelimit", quota)])));
+        }
+        assert_eq!(gate.state().allowance.as_ref().unwrap().remaining, 50);
+    }
+
+    #[tokio::test]
+    async fn stopping_the_batch_frees_a_task_held_by_the_quota() {
+        let gate = gate();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        drop(begin(&gate, &tx).await.unwrap());
+        gate.end_request(Some(&headers(&[("ratelimit", "default;a=0;w=60")])));
+
+        let (held, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(begin(&gate, &tx), async {
+                while !gate.state().hold_reported {
+                    tokio::task::yield_now().await;
+                }
+                gate.refuse("stopped".into());
+            })
+        })
+        .await
+        .expect("the held task must not wait for the reset");
+        assert_eq!(held.unwrap_err(), "stopped");
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(DownloadEvent::QuotaReached { .. })
+        ));
+        assert!(matches!(rx.try_recv(), Ok(DownloadEvent::QuotaReset)));
+    }
+
+    #[tokio::test]
+    async fn a_task_admitted_before_a_pause_waits_it_out_alone() {
+        let gate = gate();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let early = gate.admit().await;
+        let refused = gate.admit().await;
+        let started = Instant::now();
+        gate.pause(&refused, Duration::from_millis(50));
+        drop(refused);
+
+        let permit = gate.begin_request(early, &tx).await.unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(50));
+        assert!(gate.is_alone(&permit));
+    }
+
+    #[tokio::test]
     async fn a_far_off_quota_reset_does_not_hold_the_batch() {
         let gate = gate();
         let (tx, mut rx) = mpsc::unbounded_channel();
-        gate.begin_request(&tx).await.unwrap();
+        drop(begin(&gate, &tx).await.unwrap());
         gate.end_request(Some(&headers(&[("ratelimit", r#""daily";r=0;t=36000"#)])));
 
-        gate.begin_request(&tx).await.unwrap();
+        drop(begin(&gate, &tx).await.unwrap());
         assert!(rx.try_recv().is_err());
     }
 

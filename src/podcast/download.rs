@@ -249,10 +249,10 @@ struct StreamedEpisode {
 /// Request one episode's audio, waiting and retrying while the host rate limits.
 /// Returns the response with the permit its transfer must keep holding.
 ///
-/// A 429 that outlasts the retries, or that asks for more than
-/// [`throttle::MAX_RATE_LIMIT_WAIT`], stops the whole batch from sending more
-/// requests; a 503 that does so is returned, failing this episode alone. A 503
-/// with no `Retry-After` is retried briefly without holding up the others.
+/// A response that asks for more than [`throttle::MAX_RATE_LIMIT_WAIT`], or a 429 that
+/// outlasts the retries, stops the whole batch from sending more requests. A 503 that
+/// outlasts them is returned, failing this episode alone. A 503 with no `Retry-After`
+/// is retried briefly, giving up its turn meanwhile so the others carry on.
 async fn request_audio(
     gate: &TransferGate,
     mut permit: OwnedSemaphorePermit,
@@ -263,7 +263,7 @@ async fn request_audio(
     let mut attempt = 0;
     let mut unavailable = 0;
     loop {
-        gate.begin_request(tx).await?;
+        permit = gate.begin_request(permit, tx).await?;
         let mut request = super::http::client()
             .get(url.as_ref())
             .header(reqwest::header::ACCEPT_ENCODING, "identity");
@@ -279,8 +279,10 @@ async fn request_audio(
                 && unavailable < MAX_UNAVAILABLE_RETRIES
             {
                 drop(response);
+                drop(permit);
                 unavailable += 1;
                 tokio::time::sleep(Duration::from_secs(unavailable.into())).await;
+                permit = gate.admit().await;
                 continue;
             }
             return Ok((response, permit));
@@ -289,7 +291,7 @@ async fn request_audio(
         let wait = throttle::retry_wait(response.headers(), attempt);
         let too_long = wait > throttle::MAX_RATE_LIMIT_WAIT;
         if too_long || attempt >= throttle::MAX_RATE_LIMIT_RETRIES {
-            if status == reqwest::StatusCode::SERVICE_UNAVAILABLE {
+            if status == reqwest::StatusCode::SERVICE_UNAVAILABLE && !too_long {
                 return Ok((response, permit));
             }
             let advice = if too_long {
@@ -2745,12 +2747,48 @@ Invalid data found when processing input
     }
 
     #[tokio::test]
-    async fn a_long_retry_after_stops_the_batch_instead_of_hammering_the_host() {
-        let (events, requests, _) =
-            download_from_scripted_host("refused_batch", 8, 3, |_| {
-                "HTTP/1.1 429 Too Many Requests\r\nContent-Type: text/html\r\nRetry-After: 3600\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    async fn others_download_while_a_bare_503_waits_to_retry() {
+        let (events, requests, _) = download_from_scripted_host("one_broken", 3, 1, |number| {
+            if number == 0 {
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            } else {
+                "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: 4\r\nConnection: close\r\n\r\n\x00\x00\x00\x00"
+            }
+        })
+        .await;
+
+        let first_started = events.iter().find_map(|event| match event {
+            DownloadEvent::Started { episode_name, .. } => Some(episode_name),
+            _ => None,
+        });
+        let completed: Vec<&String> = events
+            .iter()
+            .filter_map(|event| match event {
+                DownloadEvent::Completed { episode_name, .. } => Some(episode_name),
+                _ => None,
             })
-            .await;
+            .collect();
+        assert_eq!(requests, 4);
+        assert_eq!(completed.len(), 3);
+        assert_eq!(completed.last().copied(), first_started);
+    }
+
+    #[tokio::test]
+    async fn a_long_retry_after_stops_the_batch_instead_of_hammering_the_host() {
+        assert_batch_stops("refused_batch", "429", |_| {
+            "HTTP/1.1 429 Too Many Requests\r\nContent-Type: text/html\r\nRetry-After: 3600\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        })
+        .await;
+        assert_batch_stops("closed_batch", "503", |_| {
+            "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 3600\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        })
+        .await;
+    }
+
+    /// Download from a host that always answers `respond`, which must name `status` and
+    /// an hour's wait, and check that no episode after the opening burst asks it again.
+    async fn assert_batch_stops(name: &str, status: &str, respond: fn(usize) -> &'static str) {
+        let (events, requests, _) = download_from_scripted_host(name, 8, 3, respond).await;
 
         let errors: Vec<&String> = events
             .iter()
@@ -2761,7 +2799,7 @@ Invalid data found when processing input
             .collect();
         assert_eq!(errors.len(), 8);
         for message in errors {
-            assert!(message.contains("429"), "{message}");
+            assert!(message.contains(status), "{message}");
             assert!(message.contains("60 minutes"), "{message}");
         }
         assert_eq!(requests, 3, "only the opening burst may reach the host");

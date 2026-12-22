@@ -9,7 +9,7 @@ All notable changes to this project will be documented in this file.
 ### Added
 
 - **Simultaneous Downloads**, a per-podcast setting from 1 to 30 for how many episodes download at the same time. It is in the podcast editor, the add-podcast wizard and **New Podcast Defaults**, and on the CLI as `--simultaneous-downloads` (`--default-simultaneous-downloads` for `config set`). `podcast show` and `config show` print it.
-- AgentP follows the request quota a host announces in `RateLimit` or `X-RateLimit` headers: once it is used up, new requests hold until it resets.
+- AgentP follows the request quota a host announces in `RateLimit` or `X-RateLimit` headers: once it is used up, new requests hold until it resets. A quota that resets more than 5 minutes later is ignored.
 
 ### Changed
 

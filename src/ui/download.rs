@@ -172,18 +172,6 @@ pub(super) fn draw_download_progress(frame: &mut Frame, app: &mut App) {
             progress.completed.len(),
             progress.total
         )
-    } else if progress.active_reencodes.len() > 1 {
-        format!(
-            "{}/{}  Re-encoding {} episodes",
-            progress.completed.len(),
-            progress.total,
-            progress.active_reencodes.len()
-        )
-    } else if let Some(name) = progress.reencoding_name() {
-        format!(
-            "{}/{}  Re-encoding: {}",
-            progress.current_index, progress.total, name
-        )
     } else if progress.waiting_for_quota {
         format!(
             "{}/{}  Waiting for the host's request limit to reset",
@@ -195,6 +183,18 @@ pub(super) fn draw_download_progress(frame: &mut Frame, app: &mut App) {
             "{}/{}  Rate limited by the host, going one at a time",
             progress.completed.len(),
             progress.total
+        )
+    } else if progress.active_reencodes.len() > 1 {
+        format!(
+            "{}/{}  Re-encoding {} episodes",
+            progress.completed.len(),
+            progress.total,
+            progress.active_reencodes.len()
+        )
+    } else if let Some(name) = progress.reencoding_name() {
+        format!(
+            "{}/{}  Re-encoding: {}",
+            progress.current_index, progress.total, name
         )
     } else if progress.active_downloads() > 1 {
         format!(
@@ -336,6 +336,14 @@ mod tests {
             "{screen}"
         );
         app.handle_download_event(DownloadEvent::QuotaReset);
+        app.handle_download_event(DownloadEvent::Completed {
+            episode_name: "Episode 1".into(),
+            index: 1,
+        });
+        app.handle_download_event(DownloadEvent::Reencoding {
+            episode_name: "Episode 1".into(),
+            index: 1,
+        });
         let screen = download_rows(&mut app, 80, 16).join("\n");
         assert!(screen.contains("going one at a time"), "{screen}");
     }

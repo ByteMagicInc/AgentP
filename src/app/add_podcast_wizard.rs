@@ -135,7 +135,7 @@ pub const WIZARD_STEPS: &[WizardStep] = &[
     },
     WizardStep {
         label: "Simultaneous Downloads",
-        hint: "Episodes to download at once (1-30). AgentP obeys any limit the host announces. Lower it if you see \"429 Too Many Requests\"",
+        hint: "Episodes to download at once (1-30). AgentP follows limits the host announces. Lower it if you see \"429 Too Many Requests\"",
         required: false,
         kind: WizardStepKind::Stepper,
     },

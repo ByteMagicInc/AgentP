@@ -211,8 +211,8 @@ pub struct PodcastFieldArgs {
         long,
         value_name = "COUNT",
         value_parser = SimultaneousDownloads::parse,
-        help = "Episodes to download at once (1-30, default 3). AgentP obeys any limit the \
-            host announces. Lower it if you see \
+        help = "Episodes to download at once (1-30). AgentP follows limits the host \
+            announces. Lower it if you see \
             \"429 Too Many Requests\""
     )]
     pub simultaneous_downloads: Option<SimultaneousDownloads>,
