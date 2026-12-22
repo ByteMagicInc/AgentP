@@ -6,6 +6,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-22
+
 ### Added
 
 - **Simultaneous Downloads**, a per-podcast setting from 1 to 30 for how many episodes download at the same time. It is in the podcast editor, the add-podcast wizard and **New Podcast Defaults**, and on the CLI as `--simultaneous-downloads` (`--default-simultaneous-downloads` for `config set`). `podcast show` and `config show` print it.
