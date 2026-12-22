@@ -293,7 +293,9 @@ mod tests {
 
     use super::super::drawn_rows;
     use super::*;
-    use crate::app::{PODCAST_FIELD_PLAYBACK_SPEED, test_app_one_podcast};
+    use crate::app::{
+        PODCAST_FIELD_PLAYBACK_SPEED, PODCAST_FIELD_SIMULTANEOUS_DOWNLOADS, test_app_one_podcast,
+    };
     use crate::podcast::PlaybackSpeed;
 
     #[test]
@@ -313,6 +315,24 @@ mod tests {
 
         assert!(speed_row.contains("< 1.05x >"), "{speed_row}");
         assert!(app.podcast_editor.dirty);
+    }
+
+    #[test]
+    fn simultaneous_downloads_row_shows_the_stepped_count() {
+        let mut app = test_app_one_podcast();
+        app.enter_podcast_editor_existing(0);
+        app.podcast_editor
+            .list_state
+            .select(Some(PODCAST_FIELD_SIMULTANEOUS_DOWNLOADS));
+        app.podcast_editor_step_field(1);
+
+        let rows = drawn_rows(100, 40, |frame| draw_podcast_editor(frame, &mut app));
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("Simultaneous Downloads") && row.contains("< 4 >")),
+            "{}",
+            rows.join("\n")
+        );
     }
 
     #[test]

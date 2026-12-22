@@ -141,6 +141,7 @@ async fn podcast_show(args: ShowPodcastArgs) -> Result<()> {
     println!("Trim silences:         {}", bool_label(p.trim_silences));
     println!("Level volume:          {}", bool_label(p.level_volume));
     println!("Mark speed:            {}", bool_label(p.mark_speed));
+    println!("Simultaneous downloads: {}", p.simultaneous_downloads);
 
     let folder = std::path::Path::new(&config.download_dir_location).join(p.effective_album_name());
     println!("Download folder:       {}", folder.display());
@@ -275,6 +276,9 @@ fn apply_podcast_fields(podcast: &mut Podcast, fields: PodcastFieldArgs) {
     }
     if let Some(v) = fields.mark_speed {
         podcast.mark_speed = v;
+    }
+    if let Some(v) = fields.simultaneous_downloads {
+        podcast.simultaneous_downloads = v;
     }
 }
 
@@ -483,6 +487,19 @@ async fn run_download(args: DownloadArgs) -> Result<()> {
             DownloadEvent::Tagged { episode_name, .. } => {
                 println!("  Tagged: {}", episode_name);
             }
+            DownloadEvent::RateLimited { wait } => {
+                println!(
+                    "  Rate limited by the host: waiting {}s, then downloading one at a time",
+                    wait.as_secs_f64().ceil()
+                );
+            }
+            DownloadEvent::QuotaReached { wait } => {
+                println!(
+                    "  Host's request limit reached: waiting {}s for it to reset",
+                    wait.as_secs_f64().ceil()
+                );
+            }
+            DownloadEvent::QuotaReset => {}
             DownloadEvent::Warning { message } => {
                 eprintln!("  Warning: {}", message);
             }
@@ -541,6 +558,7 @@ fn run_config(command: ConfigCommand) -> Result<()> {
             println!("  trim_silences:         {}", bool_label(d.trim_silences));
             println!("  level_volume:          {}", bool_label(d.level_volume));
             println!("  mark_speed:            {}", bool_label(d.mark_speed));
+            println!("  simultaneous_downloads: {}", d.simultaneous_downloads);
             println!();
             println!(
                 "ffmpeg:         {}",
@@ -588,6 +606,9 @@ fn run_config(command: ConfigCommand) -> Result<()> {
             }
             if let Some(on) = args.default_mark_speed {
                 template.mark_speed = on;
+            }
+            if let Some(count) = args.default_simultaneous_downloads {
+                template.simultaneous_downloads = count;
             }
             save_config(&config)?;
             println!("Config updated.");

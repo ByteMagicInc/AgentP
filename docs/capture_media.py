@@ -519,7 +519,7 @@ def speed():
         t.send(b"e")
         t.capture(1200, expected=("> Merge Conflict", "Playback Speed"))
         t.send(b"G")
-        t.send(b"kkk")
+        t.send(b"kkkk")
         t.capture(1000, expected=("< 1.0x >",))
         for _ in range(10):
             t.send(b"\x1b[C")

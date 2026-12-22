@@ -6,6 +6,20 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **Simultaneous Downloads**, a per-podcast setting from 1 to 30 for how many episodes download at the same time. It is in the podcast editor, the add-podcast wizard and **New Podcast Defaults**, and on the CLI as `--simultaneous-downloads` (`--default-simultaneous-downloads` for `config set`). `podcast show` and `config show` print it.
+- AgentP follows the request quota a host announces in `RateLimit` or `X-RateLimit` headers: once it is used up, new requests hold until it resets. A quota that resets more than 5 minutes later is ignored.
+
+### Changed
+
+- AgentP downloads up to 3 episodes at once by default, down from 6.
+
+### Fixed
+
+- Downloads recover when a podcast host rate limits them (HTTP 429, or 503 with a `Retry-After`). The whole batch waits as long as the host's `Retry-After` asks, up to 5 minutes, then continues one episode at a time. Before, each episode retried on its own after at most 10 seconds while the others kept sending requests. If the host asks for a longer wait, AgentP stops sending requests and says when to try again.
+- The download screen and `agentp download` say when the host is rate limiting.
+
 ## [0.5.1] - 2026-12-17
 
 ### Changed

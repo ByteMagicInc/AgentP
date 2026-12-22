@@ -172,6 +172,18 @@ pub(super) fn draw_download_progress(frame: &mut Frame, app: &mut App) {
             progress.completed.len(),
             progress.total
         )
+    } else if progress.waiting_for_quota {
+        format!(
+            "{}/{}  Waiting for the host's request limit to reset",
+            progress.completed.len(),
+            progress.total
+        )
+    } else if progress.rate_limited && progress.active_downloads() > 0 {
+        format!(
+            "{}/{}  Rate limited by the host, going one at a time",
+            progress.completed.len(),
+            progress.total
+        )
     } else if progress.active_reencodes.len() > 1 {
         format!(
             "{}/{}  Re-encoding {} episodes",
@@ -292,6 +304,48 @@ mod tests {
             !rows.iter().any(|row| row.contains("+ Episode 1 ")),
             "expected oldest completed rows to scroll out of view:\n{screen}"
         );
+    }
+
+    #[test]
+    fn gauge_says_when_the_host_is_rate_limiting() {
+        let mut app = test_app_one_podcast();
+        app.start_download();
+        for index in 1..=3 {
+            app.handle_download_event(DownloadEvent::Started {
+                episode_name: format!("Episode {index}"),
+                index,
+                total: 5,
+            });
+        }
+        app.handle_download_event(DownloadEvent::RateLimited {
+            wait: std::time::Duration::from_secs(30),
+        });
+
+        let screen = download_rows(&mut app, 80, 16).join("\n");
+        assert!(
+            screen.contains("0/5  Rate limited by the host, going one at a time"),
+            "expected the gauge to explain the wait:\n{screen}"
+        );
+
+        app.handle_download_event(DownloadEvent::QuotaReached {
+            wait: std::time::Duration::from_secs(9),
+        });
+        let screen = download_rows(&mut app, 80, 16).join("\n");
+        assert!(
+            screen.contains("Waiting for the host's request limit"),
+            "{screen}"
+        );
+        app.handle_download_event(DownloadEvent::QuotaReset);
+        app.handle_download_event(DownloadEvent::Completed {
+            episode_name: "Episode 1".into(),
+            index: 1,
+        });
+        app.handle_download_event(DownloadEvent::Reencoding {
+            episode_name: "Episode 1".into(),
+            index: 1,
+        });
+        let screen = download_rows(&mut app, 80, 16).join("\n");
+        assert!(screen.contains("going one at a time"), "{screen}");
     }
 
     #[test]

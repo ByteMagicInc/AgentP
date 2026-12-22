@@ -14,14 +14,12 @@ use anyhow::Result;
 use id3::{Error, ErrorKind, Tag, TagLike};
 use reqwest::Url;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufWriter};
-use tokio::sync::{Mutex, Semaphore, mpsc};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::task::JoinSet;
 
 use super::data::{AudioEffects, DownloadEvent, Podcast};
 use super::rss_feed::{DownloadTarget, fetch_feed, resolve_targets_for_indices};
-
-/// Maximum simultaneous HTTP audio downloads in one batch.
-const MAX_CONCURRENT_DOWNLOADS: usize = 6;
+use super::throttle::{self, TransferGate};
 
 /// Write buffer size for streaming audio chunks to disk.
 const FILE_WRITE_BUFFER: usize = 256 * 1024;
@@ -40,9 +38,8 @@ fn max_concurrent_reencodes() -> usize {
         .clamp(1, 12)
 }
 
-/// Retry cap for transient HTTP 429 / 503 responses on audio downloads.
-const MAX_TRANSIENT_RETRIES: usize = 2;
-const MAX_RETRY_AFTER: Duration = Duration::from_secs(10);
+/// Times one episode is requested again after a 503 with no `Retry-After`.
+const MAX_UNAVAILABLE_RETRIES: u32 = 2;
 
 /// Removes a `.part` temporary file on drop unless disarmed after a successful
 /// rename, preventing orphaned partial files when a batch is cancelled.
@@ -109,7 +106,7 @@ pub async fn download_selected_episodes_with_targets(
 
     let resolved = resolve_targets_for_indices(&targets, &feed_indices);
     let total = resolved.len();
-    let download_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_DOWNLOADS));
+    let transfer_gate = Arc::new(TransferGate::new(podcast.simultaneous_downloads));
     let reencode_sem = Arc::new(Semaphore::new(max_concurrent_reencodes()));
     let ffmpeg_missing = Arc::new(AtomicBool::new(false));
     let path_locks = Arc::new(PathLocks::default());
@@ -154,7 +151,7 @@ pub async fn download_selected_episodes_with_targets(
             channel_path: Arc::clone(&channel_path),
             podcast: Arc::clone(&podcast),
             tx: tx.clone(),
-            download_sem: Arc::clone(&download_sem),
+            transfer_gate: Arc::clone(&transfer_gate),
             reencode_sem: Arc::clone(&reencode_sem),
             ffmpeg_missing: Arc::clone(&ffmpeg_missing),
             path_locks: Arc::clone(&path_locks),
@@ -235,7 +232,7 @@ struct EpisodeTask {
     channel_path: Arc<PathBuf>,
     podcast: Arc<Podcast>,
     tx: mpsc::UnboundedSender<DownloadEvent>,
-    download_sem: Arc<Semaphore>,
+    transfer_gate: Arc<TransferGate>,
     reencode_sem: Arc<Semaphore>,
     ffmpeg_missing: Arc<AtomicBool>,
     path_locks: Arc<PathLocks>,
@@ -249,20 +246,75 @@ struct StreamedEpisode {
     _path_guard: tokio::sync::OwnedMutexGuard<()>,
 }
 
-/// Parse a `Retry-After` header in seconds, clamped to [`MAX_RETRY_AFTER`].
-fn retry_delay(response: &reqwest::Response, attempt: usize) -> Duration {
-    if let Some(raw) = response
-        .headers()
-        .get(reqwest::header::RETRY_AFTER)
-        .and_then(|v| v.to_str().ok())
-        && let Ok(secs) = raw.trim().parse::<u64>()
-    {
-        return Duration::from_secs(secs).min(MAX_RETRY_AFTER);
+/// Request one episode's audio, waiting and retrying while the host rate limits.
+/// Returns the response with the permit its transfer must keep holding.
+///
+/// A response that asks for more than [`throttle::MAX_RATE_LIMIT_WAIT`], or a 429 that
+/// outlasts the retries, stops the whole batch from sending more requests. A 503 that
+/// outlasts them is returned, failing this episode alone. A 503 with no `Retry-After`
+/// is retried briefly, giving up its turn meanwhile so the others carry on.
+async fn request_audio(
+    gate: &TransferGate,
+    mut permit: OwnedSemaphorePermit,
+    url: &Url,
+    podcast: &Podcast,
+    tx: &mpsc::UnboundedSender<DownloadEvent>,
+) -> Result<(reqwest::Response, OwnedSemaphorePermit), String> {
+    let mut attempt = 0;
+    let mut unavailable = 0;
+    loop {
+        permit = gate.begin_request(permit, tx).await?;
+        let mut request = super::http::client()
+            .get(url.as_ref())
+            .header(reqwest::header::ACCEPT_ENCODING, "identity");
+        if !podcast.user_agent.is_empty() {
+            request = request.header(reqwest::header::USER_AGENT, &podcast.user_agent);
+        }
+        let sent = request.send().await;
+        gate.end_request(sent.as_ref().ok().map(reqwest::Response::headers));
+        let response = sent.map_err(|e| e.to_string())?;
+        let status = response.status();
+        if !throttle::is_rate_limit(status, response.headers()) {
+            if status == reqwest::StatusCode::SERVICE_UNAVAILABLE
+                && unavailable < MAX_UNAVAILABLE_RETRIES
+            {
+                drop(response);
+                drop(permit);
+                unavailable += 1;
+                tokio::time::sleep(Duration::from_secs(unavailable.into())).await;
+                permit = gate.admit().await;
+                continue;
+            }
+            return Ok((response, permit));
+        }
+
+        let wait = throttle::retry_wait(response.headers(), attempt);
+        let too_long = wait > throttle::MAX_RATE_LIMIT_WAIT;
+        if too_long || attempt >= throttle::MAX_RATE_LIMIT_RETRIES {
+            if status == reqwest::StatusCode::SERVICE_UNAVAILABLE && !too_long {
+                return Ok((response, permit));
+            }
+            let advice = if too_long {
+                format!("try again in {} minutes", wait.as_secs().div_ceil(60))
+            } else {
+                "try again later".to_string()
+            };
+            gate.refuse(format!(
+                "the host is rate limiting downloads (HTTP {status}), {advice}"
+            ));
+            continue;
+        }
+
+        drop(response);
+        if gate.pause(&permit, wait) {
+            let _ = tx.send(DownloadEvent::RateLimited { wait });
+        }
+        permit = gate.readmit(permit).await;
+        attempt += 1;
     }
-    Duration::from_secs((attempt as u64 + 1).min(4))
 }
 
-/// Download, optionally re-encode, and tag a single episode. Holds a download
+/// Download, optionally re-encode, and tag a single episode. Holds a transfer
 /// permit only during the HTTP transfer and releases it before re-encoding or
 /// fallback tagging so network I/O overlaps with CPU work.
 async fn process_episode(task: EpisodeTask) {
@@ -275,16 +327,14 @@ async fn process_episode(task: EpisodeTask) {
         channel_path,
         podcast,
         tx,
-        download_sem,
+        transfer_gate,
         reencode_sem,
         ffmpeg_missing,
         path_locks,
     } = task;
     let batch_index = idx + 1;
 
-    let Ok(download_permit) = download_sem.acquire_owned().await else {
-        return;
-    };
+    let transfer_permit = transfer_gate.admit().await;
 
     let _ = tx.send(DownloadEvent::Started {
         episode_name: episode_title.clone(),
@@ -303,43 +353,20 @@ async fn process_episode(task: EpisodeTask) {
         }
     };
 
-    let mut attempt = 0usize;
-    let response = loop {
-        let mut request = super::http::client()
-            .get(url.as_ref())
-            .header(reqwest::header::ACCEPT_ENCODING, "identity");
-        if !podcast.user_agent.is_empty() {
-            request = request.header(reqwest::header::USER_AGENT, &podcast.user_agent);
-        }
-        match request.send().await {
-            Ok(r) => {
-                let status = r.status();
-                if matches!(
-                    status,
-                    reqwest::StatusCode::TOO_MANY_REQUESTS
-                        | reqwest::StatusCode::SERVICE_UNAVAILABLE
-                ) && attempt < MAX_TRANSIENT_RETRIES
-                {
-                    let delay = retry_delay(&r, attempt);
-                    drop(r);
-                    tokio::time::sleep(delay).await;
-                    attempt += 1;
-                    continue;
-                }
-                break r;
-            }
-            Err(e) => {
+    let (response, transfer_permit) =
+        match request_audio(&transfer_gate, transfer_permit, &url, &podcast, &tx).await {
+            Ok(admitted) => admitted,
+            Err(reason) => {
                 let _ = tx.send(DownloadEvent::Error {
                     message: format!(
                         "Failed to download episode {} — skipping: {}",
-                        feed_index, e
+                        feed_index, reason
                     ),
                     active_index: Some(batch_index),
                 });
                 return;
             }
-        }
-    };
+        };
 
     let status = response.status();
     let content_type = response
@@ -398,7 +425,7 @@ async fn process_episode(task: EpisodeTask) {
         }
     };
 
-    drop(download_permit);
+    drop(transfer_permit);
 
     let _ = tx.send(DownloadEvent::Completed {
         episode_name: episode_title.clone(),
@@ -1602,6 +1629,7 @@ pub(crate) fn sanitize_filename(filename: &str) -> String {
 mod tests {
     use super::super::data::PlaybackSpeed;
     use super::*;
+    use crate::podcast::SimultaneousDownloads;
 
     #[test]
     fn remove_images_strips_embedded_picture_via_round_trip() {
@@ -2486,16 +2514,13 @@ Invalid data found when processing input
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
-            for _ in 0..3 {
-                let Ok((mut socket, _)) = listener.accept().await else {
-                    break;
-                };
+            while let Ok((mut socket, _)) = listener.accept().await {
                 tokio::spawn(async move {
                     let mut req_buf = [0u8; 1024];
                     let _ = socket.read(&mut req_buf).await;
                     let body = r#"{"error":"rate limited"}"#;
                     let resp = format!(
-                        "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nRetry-After: 0\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nRetry-After: 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                         body.len(),
                         body
                     );
@@ -2548,6 +2573,236 @@ Invalid data found when processing input
         );
         server.abort();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Serve every connection with the response `respond` picks from its number
+    /// (from 0), then download `episodes` episodes from there. Returns the batch's
+    /// events, how many requests arrived, and the most that were open at once after
+    /// the first `burst`, which are answered together. The podcast downloads `burst`
+    /// episodes at a time, so a gate that admits fewer never gets an answer.
+    async fn download_from_scripted_host(
+        name: &str,
+        episodes: usize,
+        burst: usize,
+        respond: fn(usize) -> &'static str,
+    ) -> (Vec<DownloadEvent>, usize, usize) {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let (served, peak_seen) = (Arc::clone(&requests), Arc::clone(&peak));
+        let server = tokio::spawn(async move {
+            let open = Arc::new(AtomicUsize::new(0));
+            let burst_arrived = Arc::new(tokio::sync::Barrier::new(burst));
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let number = served.fetch_add(1, Ordering::SeqCst);
+                let (open, peak) = (Arc::clone(&open), Arc::clone(&peak_seen));
+                let burst_arrived = Arc::clone(&burst_arrived);
+                tokio::spawn(async move {
+                    let mut request = [0u8; 1024];
+                    let _ = socket.read(&mut request).await;
+                    if number < burst {
+                        burst_arrived.wait().await;
+                    } else {
+                        let now_open = open.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak.fetch_max(now_open, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        open.fetch_sub(1, Ordering::SeqCst);
+                    }
+                    let _ = socket.write_all(respond(number).as_bytes()).await;
+                });
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("agentp_{name}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let podcast = Podcast {
+            name: name.into(),
+            album_name: name.into(),
+            simultaneous_downloads: SimultaneousDownloads::parse(&burst.to_string()).unwrap(),
+            ..Podcast::default()
+        };
+        let targets = (1..=episodes)
+            .rev()
+            .map(|feed_index| DownloadTarget {
+                feed_index,
+                title: Some(format!("Episode {feed_index}")),
+                enclosure_url: Some(format!("http://{addr}/ep-{feed_index}.mp3")),
+            })
+            .collect();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let batch = download_selected_episodes_with_targets(
+            dir.to_str().unwrap(),
+            &podcast,
+            targets,
+            (1..=episodes).collect(),
+            tx,
+        );
+        tokio::time::timeout(Duration::from_secs(30), batch)
+            .await
+            .expect("the batch must not hang")
+            .unwrap();
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+
+        let mut events = Vec::new();
+        while let Some(event) = rx.recv().await {
+            events.push(event);
+        }
+        (
+            events,
+            requests.load(Ordering::SeqCst),
+            peak.load(Ordering::SeqCst),
+        )
+    }
+
+    #[tokio::test]
+    async fn rate_limited_batch_finishes_one_episode_at_a_time() {
+        let (events, requests, peak) =
+            download_from_scripted_host("throttled_batch", 6, 3, |number| {
+                if number < 3 {
+                    "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: 4\r\nConnection: close\r\n\r\n\x00\x00\x00\x00"
+                }
+            })
+            .await;
+
+        let count =
+            |wanted: fn(&DownloadEvent) -> bool| events.iter().filter(|e| wanted(e)).count();
+        assert_eq!(count(|e| matches!(e, DownloadEvent::Completed { .. })), 6);
+        assert_eq!(count(|e| matches!(e, DownloadEvent::RateLimited { .. })), 1);
+        assert_eq!(requests, 9, "three refused requests, then one per episode");
+        assert_eq!(peak, 1, "transfers must not overlap after a 429");
+    }
+
+    #[tokio::test]
+    async fn a_podcast_downloads_as_many_at_once_as_its_setting_says() {
+        const AUDIO: &str = "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: 4\r\nConnection: close\r\n\r\n\x00\x00\x00\x00";
+        let completed = |events: &[DownloadEvent]| {
+            events
+                .iter()
+                .filter(|event| matches!(event, DownloadEvent::Completed { .. }))
+                .count()
+        };
+
+        let (events, _, peak) = download_from_scripted_host("one_at_once", 4, 1, |_| AUDIO).await;
+        assert_eq!(completed(&events), 4);
+        assert_eq!(peak, 1);
+
+        let (events, _, peak) = download_from_scripted_host("six_at_once", 12, 6, |_| AUDIO).await;
+        assert_eq!(
+            completed(&events),
+            12,
+            "the first six must be open together"
+        );
+        assert!((2..=6).contains(&peak), "{peak}");
+    }
+
+    #[tokio::test]
+    async fn an_exhausted_quota_holds_requests_until_it_resets() {
+        let started = std::time::Instant::now();
+        let (events, requests, _) = download_from_scripted_host("quota_batch", 6, 2, |number| {
+            if number < 2 {
+                "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nX-RateLimit-Limit: 2\r\nX-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: 1\r\nContent-Length: 4\r\nConnection: close\r\n\r\n\x00\x00\x00\x00"
+            } else {
+                "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: 4\r\nConnection: close\r\n\r\n\x00\x00\x00\x00"
+            }
+        })
+        .await;
+
+        let count =
+            |wanted: fn(&DownloadEvent) -> bool| events.iter().filter(|e| wanted(e)).count();
+        assert_eq!(count(|e| matches!(e, DownloadEvent::Completed { .. })), 6);
+        assert_eq!(
+            count(|e| matches!(e, DownloadEvent::QuotaReached { .. })),
+            1
+        );
+        assert_eq!(count(|e| matches!(e, DownloadEvent::QuotaReset)), 1);
+        assert_eq!(count(|e| matches!(e, DownloadEvent::RateLimited { .. })), 0);
+        assert_eq!(requests, 6);
+        assert!(started.elapsed() >= Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn a_bare_503_fails_its_own_episode_without_slowing_the_batch() {
+        let (events, requests, _) = download_from_scripted_host("broken_file", 1, 1, |_| {
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        })
+        .await;
+
+        assert_eq!(requests, 3);
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, DownloadEvent::RateLimited { .. }))
+        );
+        assert!(events.iter().any(
+            |event| matches!(event, DownloadEvent::Error { message, .. } if message.contains("503"))
+        ));
+    }
+
+    #[tokio::test]
+    async fn others_download_while_a_bare_503_waits_to_retry() {
+        let (events, requests, _) = download_from_scripted_host("one_broken", 3, 1, |number| {
+            if number == 0 {
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            } else {
+                "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: 4\r\nConnection: close\r\n\r\n\x00\x00\x00\x00"
+            }
+        })
+        .await;
+
+        let first_started = events.iter().find_map(|event| match event {
+            DownloadEvent::Started { episode_name, .. } => Some(episode_name),
+            _ => None,
+        });
+        let completed: Vec<&String> = events
+            .iter()
+            .filter_map(|event| match event {
+                DownloadEvent::Completed { episode_name, .. } => Some(episode_name),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(requests, 4);
+        assert_eq!(completed.len(), 3);
+        assert_eq!(completed.last().copied(), first_started);
+    }
+
+    #[tokio::test]
+    async fn a_long_retry_after_stops_the_batch_instead_of_hammering_the_host() {
+        assert_batch_stops("refused_batch", "429", |_| {
+            "HTTP/1.1 429 Too Many Requests\r\nContent-Type: text/html\r\nRetry-After: 3600\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        })
+        .await;
+        assert_batch_stops("closed_batch", "503", |_| {
+            "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 3600\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        })
+        .await;
+    }
+
+    /// Download from a host that always answers `respond`, which must name `status` and
+    /// an hour's wait, and check that no episode after the opening burst asks it again.
+    async fn assert_batch_stops(name: &str, status: &str, respond: fn(usize) -> &'static str) {
+        let (events, requests, _) = download_from_scripted_host(name, 8, 3, respond).await;
+
+        let errors: Vec<&String> = events
+            .iter()
+            .filter_map(|event| match event {
+                DownloadEvent::Error { message, .. } => Some(message),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(errors.len(), 8);
+        for message in errors {
+            assert!(message.contains(status), "{message}");
+            assert!(message.contains("60 minutes"), "{message}");
+        }
+        assert_eq!(requests, 3, "only the opening burst may reach the host");
     }
 
     #[tokio::test]

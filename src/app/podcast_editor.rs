@@ -191,12 +191,14 @@ impl App {
     /// Act on the highlighted field: toggle a bool, or start typing into a text
     /// field or Playback Speed.
     ///
-    /// Leading Zeros has no activation — it changes with `+` and `-`.
+    /// The other steppers have no activation — they change with `+` and `-`.
     pub fn podcast_editor_activate_field(&mut self) {
         let field = self.podcast_editor.list_state.selected().unwrap_or(0);
         if is_bool_field(field) {
             self.podcast_editor_toggle_bool();
-        } else if field != PODCAST_FIELD_LEADING_ZEROS {
+        } else if field != PODCAST_FIELD_LEADING_ZEROS
+            && field != PODCAST_FIELD_SIMULTANEOUS_DOWNLOADS
+        {
             self.podcast_editor_enter_edit_mode();
         }
     }
@@ -213,7 +215,7 @@ impl App {
                 .working_copy
                 .playback_speed
                 .number_text(),
-            18 => self.podcast_editor.working_copy.user_agent.clone(),
+            19 => self.podcast_editor.working_copy.user_agent.clone(),
             _ => return,
         };
         self.podcast_editor.text_buffer = value;
@@ -238,7 +240,7 @@ impl App {
                     return;
                 }
             },
-            18 => self.podcast_editor.working_copy.user_agent = buf,
+            19 => self.podcast_editor.working_copy.user_agent = buf,
             _ => {}
         }
         self.podcast_editor.dirty = true;
@@ -292,7 +294,8 @@ impl App {
             15 => p.trim_silences = def.trim_silences,
             16 => p.level_volume = def.level_volume,
             17 => p.mark_speed = def.mark_speed,
-            18 => p.user_agent = def.user_agent,
+            18 => p.simultaneous_downloads = def.simultaneous_downloads,
+            19 => p.user_agent = def.user_agent,
             _ => return,
         }
         self.podcast_editor.dirty = true;
@@ -316,6 +319,7 @@ impl App {
         p.trim_silences = def.trim_silences;
         p.level_volume = def.level_volume;
         p.mark_speed = def.mark_speed;
+        p.simultaneous_downloads = def.simultaneous_downloads;
         self.podcast_editor.dirty = true;
         self.podcast_editor_keep_cursor_on_shown_field();
     }
@@ -409,12 +413,30 @@ mod tests {
     }
 
     #[test]
-    fn leading_zeros_still_has_no_typed_value() {
-        let mut app = editor_on(PODCAST_FIELD_LEADING_ZEROS);
+    fn whole_number_steppers_have_no_typed_value() {
+        for field in [
+            PODCAST_FIELD_LEADING_ZEROS,
+            PODCAST_FIELD_SIMULTANEOUS_DOWNLOADS,
+        ] {
+            let mut app = editor_on(field);
+            app.podcast_editor_activate_field();
+            assert_eq!(app.podcast_editor.edit_mode, ConfigEditMode::Navigate);
+        }
+    }
 
-        app.podcast_editor_activate_field();
+    #[test]
+    fn simultaneous_downloads_steps_mark_the_editor_dirty_and_restore() {
+        let mut app = editor_on(PODCAST_FIELD_SIMULTANEOUS_DOWNLOADS);
+        app.podcast_editor_step_field(2);
+        let count = |app: &App| app.podcast_editor.working_copy.simultaneous_downloads.get();
+        assert_eq!(count(&app), 5);
+        assert!(app.podcast_editor.dirty);
 
-        assert_eq!(app.podcast_editor.edit_mode, ConfigEditMode::Navigate);
+        app.podcast_editor_restore_default();
+        assert_eq!(count(&app), 3);
+        app.podcast_editor_step_field(2);
+        app.podcast_editor_reset_all_defaults();
+        assert_eq!(count(&app), 3);
     }
 
     #[test]
@@ -424,7 +446,7 @@ mod tests {
         app.podcast_editor_move_down();
         assert_eq!(
             app.podcast_editor.list_state.selected(),
-            Some(PODCAST_FIELD_COUNT - 1)
+            Some(PODCAST_FIELD_SIMULTANEOUS_DOWNLOADS)
         );
         app.podcast_editor_move_up();
         assert_eq!(

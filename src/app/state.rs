@@ -83,6 +83,11 @@ pub struct DownloadProgress {
     pub active_reencodes: Vec<usize>,
     /// Batch indices of HTTP audio transfers currently in flight.
     in_flight_downloads: HashSet<usize>,
+    /// Whether the host has rate limited this batch, which then downloads one
+    /// episode at a time until it finishes.
+    pub rate_limited: bool,
+    /// Whether new requests are holding until the host's announced quota resets.
+    pub waiting_for_quota: bool,
     pub finished: bool,
     pub warnings: Vec<String>,
     pub errors: Vec<String>,
@@ -99,6 +104,8 @@ impl DownloadProgress {
             completed_indices: Vec::new(),
             active_reencodes: Vec::new(),
             in_flight_downloads: HashSet::new(),
+            rate_limited: false,
+            waiting_for_quota: false,
             finished: false,
             warnings: Vec::new(),
             errors: Vec::new(),
@@ -214,12 +221,12 @@ pub const CONFIG_MENU_ITEM_COUNT: usize = 11;
 /// - `add_podcast_step_is_visible` and `add_podcast_commit_text`
 /// - the field constants below, read by `ffmpeg_warning_text` in `ui/widgets.rs` and by
 ///   the typed speed in `podcast_editor.rs`
-/// - the `wizard_has_nineteen_steps` test
+/// - the `wizard_has_twenty_steps` test
 ///
 /// Their catch-all arms make a missed site fail silently, and
 /// `wizard_steps_match_field_index_constants` checks only `WIZARD_STEPS`
 /// against these constants, not the match arms.
-pub const PODCAST_FIELD_COUNT: usize = 19;
+pub const PODCAST_FIELD_COUNT: usize = 20;
 /// Index of the first field after the identity text fields, where the template
 /// editor starts.
 pub const PODCAST_FIELD_BOOL_START: usize = 4;
@@ -235,6 +242,8 @@ pub const PODCAST_FIELD_TRIM_SILENCES: usize = 15;
 pub const PODCAST_FIELD_LEVEL_VOLUME: usize = 16;
 /// Index of the Mark Speed bool field, shown only while the speed is not 1.0x.
 pub const PODCAST_FIELD_MARK_SPEED: usize = 17;
+/// Index of the Simultaneous Downloads stepper.
+pub const PODCAST_FIELD_SIMULTANEOUS_DOWNLOADS: usize = 18;
 
 /// Whether the field at `field` is a yes/no field, toggled with `Space`.
 pub fn is_bool_field(field: usize) -> bool {
@@ -684,6 +693,15 @@ impl App {
                 if let Some(row) = self.download_progress.completed_row(index, &episode_name) {
                     self.download_progress.completed[row].tagged = true;
                 }
+            }
+            DownloadEvent::RateLimited { .. } => {
+                self.download_progress.rate_limited = true;
+            }
+            DownloadEvent::QuotaReached { .. } => {
+                self.download_progress.waiting_for_quota = true;
+            }
+            DownloadEvent::QuotaReset => {
+                self.download_progress.waiting_for_quota = false;
             }
             DownloadEvent::Warning { message } => {
                 self.download_progress.warnings.push(message);

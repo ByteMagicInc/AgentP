@@ -1408,7 +1408,8 @@ mod tests {
     use super::*;
     use crate::app::{
         PODCAST_FIELD_BOOL_START, PODCAST_FIELD_COUNT, PODCAST_FIELD_LEADING_ZEROS,
-        PODCAST_FIELD_PLAYBACK_SPEED, PODCAST_FIELD_TRIM_SILENCES,
+        PODCAST_FIELD_PLAYBACK_SPEED, PODCAST_FIELD_SIMULTANEOUS_DOWNLOADS,
+        PODCAST_FIELD_TRIM_SILENCES,
     };
 
     fn press(code: KeyCode) -> KeyEvent {
@@ -1755,7 +1756,11 @@ mod tests {
             ],
         );
 
-        for stepper in [PODCAST_FIELD_LEADING_ZEROS, PODCAST_FIELD_PLAYBACK_SPEED] {
+        for stepper in [
+            PODCAST_FIELD_LEADING_ZEROS,
+            PODCAST_FIELD_PLAYBACK_SPEED,
+            PODCAST_FIELD_SIMULTANEOUS_DOWNLOADS,
+        ] {
             assert_hints(
                 &wizard_app(stepper),
                 &[
@@ -1914,7 +1919,11 @@ mod tests {
             app.podcast_editor.list_state.select(Some(field));
             assert_eq!(resolve_context(&app, &press(KeyCode::Char('+'))), None);
         }
-        for field in [PODCAST_FIELD_LEADING_ZEROS, PODCAST_FIELD_PLAYBACK_SPEED] {
+        for field in [
+            PODCAST_FIELD_LEADING_ZEROS,
+            PODCAST_FIELD_PLAYBACK_SPEED,
+            PODCAST_FIELD_SIMULTANEOUS_DOWNLOADS,
+        ] {
             app.podcast_editor.list_state.select(Some(field));
             assert_eq!(
                 resolve_context(&app, &press(KeyCode::Char('+'))),
