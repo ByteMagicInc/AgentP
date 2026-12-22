@@ -12,6 +12,7 @@
   "trim_silences": false,
   "level_volume": false,
   "mark_speed": false,
+  "simultaneous_downloads": 3,
   "append_number_to_title": true,
   "leading_zeros_amount": 3
 }

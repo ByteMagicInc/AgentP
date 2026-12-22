@@ -29,7 +29,7 @@ AgentP is one Rust binary with two modes: an interactive **TUI** (`ratatui`/`cro
 
 - **Async and redraws:** episode, latest-title and feed-metadata fetches and downloads run on `tokio::spawn` and report over unbounded `mpsc` channels, sending errors as `String`. The TUI loop is event-driven via `tokio::select!` over terminal input (forwarded from a dedicated input thread), background channels, an animation timer only when the active screen animates (banner reveal/blink or episode loading dots) or the command palette is open, and the `ffmpeg` status notifier in `podcast/ffmpeg.rs` only while an editor or wizard holds an ffmpeg-dependent podcast setting; bursts are coalesced with `try_recv` before redrawing. The CLI awaits the same functions directly.
 - **Tests never run `ffmpeg`.** App-state code leaves `ffmpeg::refresh_in_background` to `tui.rs`, which calls it at launch in `run` and in `apply_action` whenever an action turns on a setting that needs it (`Podcast::uses_ffmpeg`: Convert To MP3 or an audio effect, which is a Playback Speed other than 1.0x, Trim Silences or Level Volume).
-- **HTTP** goes through `podcast::http::client()`, which carries the `User-Agent` some podcast hosts require; a podcast's `user_agent` overrides it on audio downloads only.
+- **HTTP** goes through `podcast::http::client()`, which carries the `User-Agent` some podcast hosts require; a podcast's `user_agent` overrides it on audio downloads only. Audio requests also pass through the batch's `TransferGate` (`podcast/throttle.rs`), which holds the per-podcast `simultaneous_downloads` limit, the shared 429 back-off and the host's announced quota; a request sent around it breaks all three.
 
 ## TUI
 

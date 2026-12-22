@@ -254,7 +254,7 @@ The menu has eleven rows: **Add New Podcast**, **Download Folder**, **Default Mo
 | `↑` / `k` / `Backspace` on a yes/no or numeric step | Previous step |
 | `Backspace` on an empty text step | Previous step |
 | `Space` | Toggle a yes/no step |
-| `←` / `-`, `→` / `+` | Adjust the leading-zeros count, or the playback speed by 0.05x |
+| `←` / `-`, `→` / `+` | Adjust the leading-zeros count, the simultaneous downloads, or the playback speed by 0.05x |
 | `Ctrl+V` | Paste into a text step |
 | `Esc` | Cancel the wizard, or cancel an in-flight feed fetch |
 
@@ -266,7 +266,7 @@ The menu has eleven rows: **Add New Podcast**, **Download Folder**, **Default Mo
 | `Enter` | Edit a text field, type an exact playback speed such as `1.37`, or toggle a yes/no field |
 | `Enter` / `Esc` while editing text | Commit or cancel the edit; a speed out of range stays open with the reason shown |
 | `Space` | Toggle a yes/no field |
-| `←` / `-`, `→` / `+` | Adjust the leading-zeros count, or the playback speed by 0.05x (a typed speed snaps to the next step) |
+| `←` / `-`, `→` / `+` | Adjust the leading-zeros count, the simultaneous downloads, or the playback speed by 0.05x (a typed speed snaps to the next step) |
 | `r` | Restore the current field to its built-in default |
 | `R` | Reset every yes/no and numeric field to built-in defaults (template editor only) |
 | `s` | Save |
@@ -318,6 +318,7 @@ agentp config set --download-dir ~/Podcasts
 agentp config set --default-mode cli
 agentp config set --banner-style ascii
 agentp config set --default-playback-speed 1.5
+agentp config set --default-simultaneous-downloads 2
 agentp config set --default-trim-silences true --default-level-volume true --default-mark-speed true
 agentp config path
 
@@ -364,13 +365,14 @@ Each entry in `podcasts.json` has the same shape as `default_podcast` plus its i
 | `trim_silences` | `--trim-silences` | Shorten pauses longer than about 0.6 s to about 0.6 s, like a podcast app's smart speed; works at any speed. Re-encodes to MP3 with ffmpeg |
 | `level_volume` | `--level-volume` | Even out loud and quiet stretches so every voice is easy to hear. Re-encodes to MP3 with ffmpeg |
 | `mark_speed` | `--mark-speed` | Append the speed to the file name and the written title tag, such as `Episode (1.5x)`; applies only when `playback_speed` is not `1.0`, and the TUI shows it only then |
+| `simultaneous_downloads` | `--simultaneous-downloads` | Episodes to download at once, `1` to `30` (default `3`). Any [request limit the host announces](#download-layout) is followed automatically. Lower it if you get `429 Too Many Requests`, which also makes AgentP download one at a time for the rest of that run |
 
 > [!NOTE]
 > Older configs that use `override_*`, `leading_zeros_to_title`, `remove_image`, or `create_new_tags` still load. AgentP rewrites them with the current key names the next time it saves.
 
 ### New-podcast defaults
 
-The `default_podcast` block in `config.json` is copied into every podcast you create, whether through the TUI wizard or `agentp podcast add`. Edit it from **New Podcast Defaults** in the TUI config menu or directly in the file; `agentp config set` takes `--default-playback-speed`, `--default-trim-silences`, `--default-level-volume` and `--default-mark-speed` to set its audio settings from the CLI. Changing the template does not touch podcasts that already exist.
+The `default_podcast` block in `config.json` is copied into every podcast you create, whether through the TUI wizard or `agentp podcast add`. Edit it from **New Podcast Defaults** in the TUI config menu or directly in the file; `agentp config set` takes `--default-playback-speed`, `--default-trim-silences`, `--default-level-volume` and `--default-mark-speed` to set its audio settings from the CLI, and `--default-simultaneous-downloads` for the number of episodes downloaded at once. Changing the template does not touch podcasts that already exist.
 
 ### Download layout
 
@@ -385,7 +387,7 @@ Downloads are organized by album name, which falls back to the podcast name when
 
 By default an episode keeps the format the feed serves, so a feed that mixes formats, as Latent Space does, gives you some `<episode>.m4a` files. Turn on `convert_to_mp3` and every episode lands as `.mp3` once its conversion succeeds. It still keeps its original format when ffmpeg is missing, when the conversion fails, or when AgentP cannot identify the file's format.
 
-AgentP downloads up to 6 episodes at once and streams each one to disk. It retries HTTP 429 and 503 responses up to twice. If an audio request still returns a non-2xx status, the download fails.
+AgentP downloads up to `simultaneous_downloads` episodes at once (3 by default) and streams each one to disk. When audio responses announce the host's request quota (`RateLimit`, `RateLimit-Remaining` or `X-RateLimit-Remaining` headers), AgentP holds new requests once the quota is used up, until it resets, so it is not refused; it ignores a quota that resets more than 5 minutes later. Few podcast hosts announce one. When the host answers HTTP 429, or 503 with a `Retry-After`, the whole batch waits, then continues one episode at a time. The wait is the response's `Retry-After`, or the time until its announced quota resets, or 2 seconds doubling with each retry when it has neither, and an episode is retried up to 5 times. If a 429 outlasts those retries, or asks for a wait of more than 5 minutes, AgentP sends no more requests and the remaining episodes fail with that reason; run the download again later. A 503 without `Retry-After` is retried twice for that episode alone. Any other non-2xx status, or a 503 that outlasts its retries, fails only that episode.
 
 For MP3s that need no conversion or effects, AgentP can update ID3 tags as it writes the file. When ffmpeg re-encodes an episode, it applies your tag and artwork settings in the same pass. AgentP normally runs one fewer ffmpeg job than the number of available CPU cores, with a minimum of 1 and a maximum of 12.
 

@@ -2,7 +2,7 @@
 
 use clap::{ArgGroup, Args, Parser, Subcommand};
 
-use crate::podcast::{BannerStyle, DefaultMode, PlaybackSpeed};
+use crate::podcast::{BannerStyle, DefaultMode, PlaybackSpeed, SimultaneousDownloads};
 
 #[derive(Parser)]
 #[command(
@@ -207,6 +207,15 @@ pub struct PodcastFieldArgs {
             when the playback speed is not 1.0"
     )]
     pub mark_speed: Option<bool>,
+    #[arg(
+        long,
+        value_name = "COUNT",
+        value_parser = SimultaneousDownloads::parse,
+        help = "Episodes to download at once (1-30, default 3). AgentP obeys any limit the \
+            host announces. Lower it if you see \
+            \"429 Too Many Requests\""
+    )]
+    pub simultaneous_downloads: Option<SimultaneousDownloads>,
 }
 
 #[derive(Args)]
@@ -287,6 +296,13 @@ pub struct ConfigSetArgs {
         help = "Set whether new podcasts mark a changed speed in the file name and title"
     )]
     pub default_mark_speed: Option<bool>,
+    #[arg(
+        long,
+        value_name = "COUNT",
+        value_parser = SimultaneousDownloads::parse,
+        help = "Set how many episodes new podcasts download at once, 1 to 30"
+    )]
+    pub default_simultaneous_downloads: Option<SimultaneousDownloads>,
 }
 
 #[derive(Subcommand)]

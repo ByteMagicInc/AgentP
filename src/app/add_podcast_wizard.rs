@@ -134,6 +134,12 @@ pub const WIZARD_STEPS: &[WizardStep] = &[
         kind: WizardStepKind::Bool,
     },
     WizardStep {
+        label: "Simultaneous Downloads",
+        hint: "Episodes to download at once (1-30). AgentP obeys any limit the host announces. Lower it if you see \"429 Too Many Requests\"",
+        required: false,
+        kind: WizardStepKind::Stepper,
+    },
+    WizardStep {
         label: "User-Agent",
         hint: "Custom User-Agent for this podcast's downloads — leave blank to use the default (AgentP/<version>)",
         required: false,
@@ -174,7 +180,7 @@ impl App {
     pub fn add_podcast_step_is_visible(&self, step: usize) -> bool {
         let p = &self.add_podcast.podcast;
         match step {
-            0..=5 | 10 | 14..=16 | 18 => true,
+            0..=5 | 10 | 14..=16 | 18 | 19 => true,
             PODCAST_FIELD_MARK_SPEED => p.field_applies(step),
             6..=9 | 11 => p.overwrite_tags,
             12 => p.overwrite_tags && p.overwrite_title,
@@ -196,7 +202,7 @@ impl App {
             1 => self.add_podcast.podcast.name = buf,
             2 => self.add_podcast.podcast.album_name = buf,
             3 => self.add_podcast.podcast.artist = buf,
-            18 => self.add_podcast.podcast.user_agent = buf,
+            19 => self.add_podcast.podcast.user_agent = buf,
             _ => {}
         }
     }
@@ -329,8 +335,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn wizard_has_nineteen_steps() {
-        assert_eq!(WIZARD_STEPS.len(), 19);
+    fn wizard_has_twenty_steps() {
+        assert_eq!(WIZARD_STEPS.len(), 20);
     }
 
     #[test]
@@ -338,7 +344,8 @@ mod tests {
         use crate::app::{
             PODCAST_FIELD_BOOL_START, PODCAST_FIELD_CONVERT_TO_MP3, PODCAST_FIELD_COUNT,
             PODCAST_FIELD_LEADING_ZEROS, PODCAST_FIELD_LEVEL_VOLUME, PODCAST_FIELD_MARK_SPEED,
-            PODCAST_FIELD_PLAYBACK_SPEED, PODCAST_FIELD_TRIM_SILENCES,
+            PODCAST_FIELD_PLAYBACK_SPEED, PODCAST_FIELD_SIMULTANEOUS_DOWNLOADS,
+            PODCAST_FIELD_TRIM_SILENCES,
         };
         assert_eq!(WIZARD_STEPS.len(), PODCAST_FIELD_COUNT);
         assert_eq!(
@@ -365,6 +372,7 @@ mod tests {
                 "Trim Silences",
                 "Level Volume",
                 "Mark Speed",
+                "Simultaneous Downloads",
                 "User-Agent",
             ]
         );
@@ -375,6 +383,10 @@ mod tests {
             (PODCAST_FIELD_TRIM_SILENCES, "Trim Silences"),
             (PODCAST_FIELD_LEVEL_VOLUME, "Level Volume"),
             (PODCAST_FIELD_MARK_SPEED, "Mark Speed"),
+            (
+                PODCAST_FIELD_SIMULTANEOUS_DOWNLOADS,
+                "Simultaneous Downloads",
+            ),
         ] {
             assert_eq!(WIZARD_STEPS[field].label, label);
         }
@@ -389,7 +401,11 @@ mod tests {
             .collect();
         assert_eq!(
             steppers,
-            [PODCAST_FIELD_LEADING_ZEROS, PODCAST_FIELD_PLAYBACK_SPEED],
+            [
+                PODCAST_FIELD_LEADING_ZEROS,
+                PODCAST_FIELD_PLAYBACK_SPEED,
+                PODCAST_FIELD_SIMULTANEOUS_DOWNLOADS,
+            ],
             "Podcast::field_stepper and step_field handle exactly these"
         );
         let last = PODCAST_FIELD_COUNT - 1;
@@ -408,7 +424,7 @@ mod tests {
             remove_images: true,
             ..Podcast::default()
         };
-        assert_eq!(p.field_text(18), "Custom/1.0");
+        assert_eq!(p.field_text(19), "Custom/1.0");
         assert!(p.field_bool(5), "remove_images must read true at index 5");
         assert!(
             !p.field_bool(4),
@@ -533,13 +549,20 @@ mod tests {
         assert!(!app.add_podcast_next());
         assert_eq!(
             app.add_podcast.step, 18,
-            "Mark Speed is skipped at 1.0x, so User-Agent comes next"
+            "Mark Speed is skipped at 1.0x, so Simultaneous Downloads comes next"
         );
+        app.add_podcast_step_field(-1);
+        assert_eq!(app.add_podcast.podcast.simultaneous_downloads.get(), 2);
+
+        assert!(!app.add_podcast_next());
+        assert_eq!(WIZARD_STEPS[app.add_podcast.step].label, "User-Agent");
 
         app.add_podcast.text_buffer = "Custom/1.0".into();
         assert!(app.add_podcast_next());
         assert_eq!(app.add_podcast.podcast.user_agent, "Custom/1.0");
 
+        app.add_podcast_prev();
+        assert_eq!(app.add_podcast.step, 18);
         app.add_podcast_prev();
         assert_eq!(app.add_podcast.step, 16);
     }

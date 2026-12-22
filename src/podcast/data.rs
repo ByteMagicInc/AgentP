@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::sync::LazyLock;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -104,6 +105,10 @@ pub struct Podcast {
     /// the written title tag and the file name, such as `Episode (1.5x)`.
     #[serde(default)]
     pub mark_speed: bool,
+    /// How many episodes of this podcast download at the same time. A host that
+    /// rate limits brings it down to one for the rest of that batch.
+    #[serde(default)]
+    pub simultaneous_downloads: SimultaneousDownloads,
 }
 
 impl Podcast {
@@ -121,7 +126,7 @@ impl Podcast {
             1 => self.name.clone(),
             2 => self.album_name.clone(),
             3 => self.artist.clone(),
-            18 => self.user_agent.clone(),
+            19 => self.user_agent.clone(),
             _ => String::new(),
         }
     }
@@ -170,22 +175,31 @@ impl Podcast {
         match step {
             13 => self.leading_zeros_amount.to_string(),
             14 => self.playback_speed.to_string(),
+            18 => self.simultaneous_downloads.to_string(),
             _ => String::new(),
         }
     }
 
     /// Moves a stepper field `delta` steps, stopping at its limits; returns whether it changed.
     pub fn step_field(&mut self, step: usize, delta: i64) -> bool {
-        let before = (self.leading_zeros_amount, self.playback_speed);
+        let steppers = |podcast: &Self| {
+            (
+                podcast.leading_zeros_amount,
+                podcast.playback_speed,
+                podcast.simultaneous_downloads,
+            )
+        };
+        let before = steppers(self);
         match step {
             13 => {
                 self.leading_zeros_amount =
                     (self.leading_zeros_amount as i64 + delta).max(0) as usize;
             }
             14 => self.playback_speed = self.playback_speed.stepped(delta),
+            18 => self.simultaneous_downloads = self.simultaneous_downloads.stepped(delta),
             _ => {}
         }
-        before != (self.leading_zeros_amount, self.playback_speed)
+        before != steppers(self)
     }
 
     /// Whether a field applies to this podcast's other settings, so the editor and
@@ -382,6 +396,72 @@ impl fmt::Display for PlaybackSpeed {
     }
 }
 
+/// How many episodes of one podcast download at the same time, from 1 to 30.
+///
+/// Loading never fails on a hand-edited number: one outside the range is clamped to
+/// it, so `0` cannot leave a download waiting forever. Typed values are strict
+/// instead, through [`SimultaneousDownloads::parse`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "f64", into = "u8")]
+pub struct SimultaneousDownloads(u8);
+
+impl SimultaneousDownloads {
+    pub const MIN: Self = Self(1);
+    pub const MAX: Self = Self(30);
+
+    pub fn get(self) -> u32 {
+        self.0.into()
+    }
+
+    /// This count moved by `delta`, held inside the range.
+    pub fn stepped(self, delta: i64) -> Self {
+        let target = i64::from(self.0).saturating_add(delta);
+        Self(target.clamp(Self::MIN.0.into(), Self::MAX.0.into()) as u8)
+    }
+
+    pub fn parse(text: &str) -> Result<Self, String> {
+        text.trim()
+            .parse()
+            .ok()
+            .filter(|count| (Self::MIN.0..=Self::MAX.0).contains(count))
+            .map(Self)
+            .ok_or_else(|| {
+                format!(
+                    "'{text}' is not a whole number from {} to {}",
+                    Self::MIN,
+                    Self::MAX
+                )
+            })
+    }
+}
+
+impl Default for SimultaneousDownloads {
+    fn default() -> Self {
+        Self(3)
+    }
+}
+
+impl From<f64> for SimultaneousDownloads {
+    fn from(value: f64) -> Self {
+        if !value.is_finite() {
+            return Self::default();
+        }
+        Self(value.clamp(Self::MIN.0.into(), Self::MAX.0.into()) as u8)
+    }
+}
+
+impl From<SimultaneousDownloads> for u8 {
+    fn from(count: SimultaneousDownloads) -> Self {
+        count.0
+    }
+}
+
+impl fmt::Display for SimultaneousDownloads {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
 static DEFAULT_PODCAST: LazyLock<Podcast> = LazyLock::new(|| {
     serde_json::from_str(include_str!("../../default.config.json"))
         .expect("default.config.json must be valid")
@@ -450,6 +530,18 @@ pub enum DownloadEvent {
         episode_name: String,
         index: usize,
     },
+    /// The host refused a request for coming too fast. The batch waits `wait`,
+    /// then downloads one episode at a time; nothing has failed.
+    RateLimited {
+        wait: Duration,
+    },
+    /// The host's headers say its request quota is used up, so new requests hold
+    /// for `wait`, until it resets. No request was refused.
+    QuotaReached {
+        wait: Duration,
+    },
+    /// The hold announced by `QuotaReached` is over.
+    QuotaReset,
     /// Something went wrong but the episode is on disk and usable, such as a
     /// conversion that could not run; it does not fail the download.
     Warning {
@@ -512,6 +604,10 @@ mod tests {
 
         assert_eq!(template["convert_to_mp3"], serde_json::Value::Bool(false));
         assert_eq!(template["playback_speed"], serde_json::json!(1.0));
+        assert_eq!(
+            template["simultaneous_downloads"],
+            serde_json::json!(SimultaneousDownloads::default())
+        );
         for effect in ["trim_silences", "level_volume", "mark_speed"] {
             assert_eq!(template[effect], serde_json::Value::Bool(false), "{effect}");
         }
@@ -588,6 +684,54 @@ mod tests {
         assert_eq!(load("-2"), 50);
         assert_eq!(load("1.236"), 124);
         assert_eq!(load("2"), 200);
+    }
+
+    #[test]
+    fn simultaneous_downloads_defaults_and_clamps_on_load() {
+        let load = |setting: &str| {
+            let json = format!(
+                r#"{{"overwrite_tags": true, "overwrite_album_name": true, "overwrite_artist": true, "overwrite_title": true, "overwrite_file_name": false, "leading_zeros_amount": 0{setting}}}"#
+            );
+            serde_json::from_str::<Podcast>(&json)
+                .unwrap()
+                .simultaneous_downloads
+                .get()
+        };
+
+        assert_eq!(load(""), 3, "configs saved before the setting existed");
+        assert_eq!(load(r#", "simultaneous_downloads": 0"#), 1);
+        assert_eq!(load(r#", "simultaneous_downloads": -4"#), 1);
+        assert_eq!(load(r#", "simultaneous_downloads": 6"#), 6);
+        assert_eq!(load(r#", "simultaneous_downloads": 500"#), 30);
+    }
+
+    #[test]
+    fn simultaneous_downloads_round_trips_as_a_whole_number() {
+        let podcast = Podcast {
+            simultaneous_downloads: SimultaneousDownloads::parse("5").unwrap(),
+            ..Podcast::default()
+        };
+        let json = serde_json::to_string(&podcast).unwrap();
+        assert!(json.contains("\"simultaneous_downloads\":5"), "{json}");
+    }
+
+    #[test]
+    fn simultaneous_downloads_parse_and_steps_stay_in_range() {
+        for bad in ["0", "31", "-1", "2.5", "", "many"] {
+            assert!(SimultaneousDownloads::parse(bad).is_err(), "{bad}");
+        }
+        assert_eq!(SimultaneousDownloads::parse("30").unwrap().get(), 30);
+        let mut podcast = Podcast::default();
+        assert!(podcast.step_field(18, 1));
+        assert_eq!(podcast.field_stepper(18), "4");
+        podcast.step_field(18, -10);
+        assert_eq!(podcast.simultaneous_downloads, SimultaneousDownloads::MIN);
+        assert!(
+            !podcast.step_field(18, -1),
+            "a step past the limit is no change"
+        );
+        podcast.step_field(18, 100);
+        assert_eq!(podcast.simultaneous_downloads, SimultaneousDownloads::MAX);
     }
 
     #[test]
