@@ -44,8 +44,12 @@ pub fn format_display_date(date: NaiveDate) -> String {
 }
 
 /// Parse an RFC 2822 publish date, keeping its time and the feed's offset.
+///
+/// A year past 9999 counts as unreadable: the feed is untrusted, and converting a
+/// date at the edge of chrono's range to another time zone panics.
 pub fn parse_pub_datetime(raw: Option<&str>) -> Option<DateTime<FixedOffset>> {
     raw.and_then(|s| DateTime::parse_from_rfc2822(s).ok())
+        .filter(|published| (0..=9999).contains(&published.year()))
 }
 
 /// Parse an RFC 2822 publish date into its feed-local `NaiveDate`.

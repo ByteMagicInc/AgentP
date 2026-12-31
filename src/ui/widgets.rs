@@ -718,6 +718,17 @@ mod tests {
     }
 
     #[test]
+    fn a_feed_date_at_the_edge_of_the_calendar_is_treated_as_unreadable() {
+        let now = DateTime::parse_from_rfc3339("2026-03-31T09:00:00+05:00").unwrap();
+        for raw in [
+            "31 Dec 262142 23:59:59 +0000",
+            "31 Dec 10000 23:59:59 +0000",
+        ] {
+            assert_eq!(format_date_at(Some(raw), now), "", "{raw}");
+        }
+    }
+
+    #[test]
     fn date_column_reserved_only_when_the_text_still_fits() {
         let reserved = DATE_COLUMN_GAP + DATE_COLUMN_WIDTH + DATE_COLUMN_TRAIL;
         assert_eq!(date_column_text_width(60, 12), Some(60 - reserved));
