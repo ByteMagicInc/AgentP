@@ -11,6 +11,8 @@ Run from the repository root with network access for live RSS feeds:
 Install DejaVu Sans and Sans Mono, including Bold and Oblique faces, under
 /usr/share/fonts/truetype/dejavu (Debian/Ubuntu: fonts-dejavu-core and
 fonts-dejavu-extra), or point AGENTP_MEDIA_FONTS at a folder holding them.
+Install ffmpeg too, or the playback speed pictures show a warning that it is
+missing.
 The script overwrites the ten files in docs/assets; inspect them before
 committing. Episode titles and dates vary with live feeds.
 
@@ -171,7 +173,11 @@ def draw_glyph(draw, x, y, ch, fg):
 
 
 class Terminal:
-    """Own one isolated TUI process, its emulated screen, and captured frames."""
+    """Own one isolated TUI process, its emulated screen, and captured frames.
+
+    The process gets its own session. Otherwise AgentP takes its size from the
+    terminal this script runs in, not from the COLS x ROWS pseudo-terminal.
+    """
 
     def __init__(self, omit=None):
         self.home = tempfile.TemporaryDirectory(prefix="agentp-media-")
@@ -209,6 +215,7 @@ class Terminal:
             stdout=slave,
             stderr=slave,
             env=env,
+            start_new_session=True,
         )
         os.close(slave)
         self.frames, self.durations = [], []
