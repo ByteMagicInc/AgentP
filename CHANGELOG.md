@@ -6,6 +6,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- CLI commands no longer crash when the program reading their output stops early, as in `agentp config show | head -1`. A download or a settings change now finishes.
+
 ## [0.5.3] - 2026-12-31
 
 ### Added

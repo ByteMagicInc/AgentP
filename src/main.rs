@@ -8,7 +8,7 @@ mod tui;
 mod ui;
 
 use anyhow::Result;
-use clap::{CommandFactory, Parser};
+use clap::Parser;
 
 use cli::Cli;
 use podcast::{DefaultMode, load_config};
@@ -31,8 +31,7 @@ async fn main() -> Result<()> {
             match mode {
                 DefaultMode::Tui => launch_tui(config, freshly_created).await,
                 DefaultMode::Cli => {
-                    Cli::command().print_help()?;
-                    println!();
+                    cli::print_help()?;
                     Ok(())
                 }
             }
