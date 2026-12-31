@@ -520,6 +520,7 @@ fn handle_key(app: &mut App, key: KeyEvent, channels: &mut Channels) -> bool {
     if key.kind != KeyEventKind::Press {
         return false;
     }
+    app.sort_follows_cursor = true;
 
     if let Some(action) = app::resolve_global(app, &key) {
         apply_action(app, action, channels);
@@ -950,6 +951,34 @@ mod tests {
         let mut latest = spawn_latest_fetches(&app);
         assert!(matches!(latest.recv().await, Some(LatestUpdate::Settled)));
         assert!(latest.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn the_launch_sort_keeps_a_podcast_the_user_moved_back_to() {
+        let mut app = app::test_app_one_podcast();
+        app.config.podcasts.push(podcast::Podcast {
+            name: "Fresh".into(),
+            feed_url: "http://example.com/fresh".into(),
+            ..podcast::Podcast::default()
+        });
+        app.latest_episodes = vec![None; 2];
+        app.rebuild_podcast_order_at_row(0);
+        let mut channels = Channels {
+            latest: mpsc::unbounded_channel().1,
+            episodes: mpsc::unbounded_channel().1,
+            downloads: mpsc::unbounded_channel().1,
+            feed_info: mpsc::unbounded_channel().1,
+        };
+        for code in [KeyCode::Down, KeyCode::Up] {
+            let key = KeyEvent::new(code, KeyModifiers::NONE);
+            handle_key(&mut app, key, &mut channels);
+        }
+
+        let date = "Tue, 10 Mar 2020 10:00:00 +0000".to_string();
+        app.set_latest_episode("http://example.com/fresh", ("Ep".into(), Some(date)));
+        app.latest_episodes_settled();
+        assert_eq!(app.podcast_order, [1, 0]);
+        assert_eq!(app.selected_podcast_index(), 0);
     }
 
     #[tokio::test]

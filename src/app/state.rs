@@ -304,8 +304,9 @@ pub struct App {
     /// Publish date of each feed's latest episode, keyed by `feed_url`. Unlike
     /// `latest_episodes` it outlives a refresh, so the sorted list keeps its order.
     pub latest_dates: HashMap<String, DateTime<FixedOffset>>,
-    /// Whether the launch sort has run; later ones always follow the cursor's podcast.
-    pub launch_sort_done: bool,
+    /// Whether a sort keeps the cursor on its podcast. The first key press or the
+    /// launch sort turns it on; until then the cursor stays on the first row.
+    pub sort_follows_cursor: bool,
     pub latest_episodes: Vec<Option<(String, Option<String>)>>,
     pub download_progress: DownloadProgress,
     pub should_quit: bool,
@@ -382,7 +383,7 @@ impl App {
             podcast_list_state: list_state,
             podcast_order: (0..podcast_count).collect(),
             latest_dates: HashMap::new(),
-            launch_sort_done: false,
+            sort_follows_cursor: false,
             latest_episodes: vec![None; podcast_count],
             download_progress: DownloadProgress::new(),
             should_quit: false,

@@ -67,15 +67,13 @@ impl App {
     /// Sort by the dates that have arrived.
     ///
     /// The cursor follows its podcast, which any other screen may be working on.
-    /// Only the first sort after launch leaves a cursor on the first row there, so
-    /// AgentP opens on the most recently updated podcast.
+    /// Only the first sort after launch, and only before any key press, leaves the
+    /// cursor on the first row, so AgentP opens on the podcast with the newest episode.
     pub fn latest_episodes_settled(&mut self) {
-        let at_top = self.podcast_list_state.selected().unwrap_or(0) == 0;
-        let launching = !std::mem::replace(&mut self.launch_sort_done, true);
-        if launching && self.screen == Screen::PodcastList && at_top {
-            self.rebuild_podcast_order_at_row(0);
-        } else {
+        if std::mem::replace(&mut self.sort_follows_cursor, true) {
             self.rebuild_podcast_order(self.selected_podcast_index());
+        } else {
+            self.rebuild_podcast_order_at_row(0);
         }
     }
 
@@ -153,6 +151,7 @@ mod tests {
         assert_eq!(app.selected_podcast_index(), 2);
 
         let mut app = dated_app();
+        app.sort_follows_cursor = true;
         app.move_down();
         app.latest_episodes_settled();
         assert_eq!(app.selected_podcast_index(), 1);
@@ -173,6 +172,7 @@ mod tests {
     #[test]
     fn a_sort_behind_another_screen_never_changes_the_selected_podcast() {
         let mut app = dated_app();
+        app.sort_follows_cursor = true;
         app.enter_episode_select();
         app.latest_episodes_settled();
         assert_eq!(app.podcast_order, [2, 3, 0, 1]);

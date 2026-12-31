@@ -173,7 +173,7 @@ Available on the podcast list, episode select, podcast picker, config menu, and 
 | `c` | Config menu |
 | `D` | Delete selected podcast; confirm with `y` or `D`, cancel with `Esc` |
 
-The list opens with the most recently updated podcast first. It sorts once every feed has answered, or after 5 seconds without the slow ones, and podcasts whose latest date is unknown come last. Sorting never changes your saved order: each row keeps the number `podcast list` and `--podcast` use.
+The list opens with the podcast that has the newest episode first. It sorts once every feed has answered, or after 5 seconds without the slow ones and again when they finish. Podcasts whose latest date is unknown come last. Sorting never changes your saved order: each row keeps the number `podcast list` and `--podcast` use.
 
 Here and in the episode list, dates from the last 30 days read as `Today`, `Yesterday`, `5 days ago` or `3 weeks ago`; older ones are written out, such as `Sep 10, 2025`.
 

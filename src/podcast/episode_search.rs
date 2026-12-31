@@ -6,12 +6,14 @@
 //! phrase matches anywhere in the title, the description, or the publish date
 //! written out (`Sep 10, 2025`, plus the full month name), even where the list
 //! shows a relative date such as `3 days ago`. A term
-//! written as a date matches episodes published in that period: month first
+//! written as a date matches episodes published in that period, and those whose
+//! title or description contains it as typed: month first
 //! with slashes or dashes (`9/10/2025`, `09-10-2025`, `9/2025`, and `9/10` for
 //! that day in any year) or year first (`2025-09-10`, `2025-09`). `#500` and
 //! `#100-120` match episode numbers. `since:`, `until:`, `after:` and
 //! `before:` take the same dates, a bare year, or a relative day (`today`,
-//! `yesterday`, `30d`, `2w`, `6m`, `1y`) and bound the publish date.
+//! `yesterday`, `30d`, `2w`, `6m`, `1y`) and bound the publish date,
+//! so they never match an episode whose date is missing or unreadable.
 
 use chrono::{DateTime, Datelike, FixedOffset, Months, NaiveDate};
 use memchr::memmem;

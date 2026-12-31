@@ -347,14 +347,14 @@ mod tests {
         });
         app.latest_episodes = vec![None; 2];
         app.rebuild_podcast_order_at_row(0);
-        let date = "Tue, 10 Mar 2026 10:00:00 +0000".to_string();
+        let date = "Tue, 10 Mar 2020 10:00:00 +0000".to_string();
         app.set_latest_episode("http://example.com/2", ("Ep".into(), Some(date)));
         app.latest_episodes_settled();
 
         let rows = super::super::drawn_rows(100, 40, |frame| draw_podcast_list(frame, &mut app));
         let row_of = |text: &str| rows.iter().position(|row| row.contains(text)).unwrap();
         assert!(row_of("2  Fresh") < row_of("1  Pod1"));
-        assert!(rows[row_of("Fresh")].contains("Mar 10, 2026"));
+        assert!(rows[row_of("Fresh")].contains("Mar 10, 2020"));
     }
 
     #[test]
