@@ -48,17 +48,20 @@ impl App {
             3 => {
                 let _ = self.config_toggle_banner_style();
             }
-            4 => self.enter_template_editor(),
-            5 => self.enter_edit_podcast_select(),
-            6 => {
+            4 => {
+                let _ = self.toggle_podcast_sort();
+            }
+            5 => self.enter_template_editor(),
+            6 => self.enter_edit_podcast_select(),
+            7 => {
                 let _ = self.config_open_file();
             }
-            7 => {
+            8 => {
                 let _ = self.config_open_podcasts_file();
             }
-            8 => self.open_download_folder(),
-            9 => self.enter_about(),
-            10 => self.open_issue(),
+            9 => self.open_download_folder(),
+            10 => self.enter_about(),
+            11 => self.open_issue(),
             _ => {}
         }
     }

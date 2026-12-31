@@ -333,7 +333,7 @@ mod tests {
     }
 
     fn gate() -> TransferGate {
-        TransferGate::new(SimultaneousDownloads::default())
+        TransferGate::new(SimultaneousDownloads::WHEN_UNSET)
     }
 
     /// Admit a task and take it as far as sending its request.

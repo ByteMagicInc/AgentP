@@ -8,7 +8,7 @@ use std::sync::LazyLock;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use super::data::{BannerStyle, Config, DefaultMode, Podcast};
+use super::data::{BannerStyle, Config, DefaultMode, Podcast, PodcastSort};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct ConfigFile {
@@ -19,6 +19,8 @@ pub(super) struct ConfigFile {
     default_mode: DefaultMode,
     #[serde(default)]
     banner_style: BannerStyle,
+    #[serde(default)]
+    podcast_sort: PodcastSort,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -79,6 +81,7 @@ pub fn save_config(config: &Config) -> Result<()> {
         default_podcast: config.default_podcast.clone(),
         default_mode: config.default_mode,
         banner_style: config.banner_style,
+        podcast_sort: config.podcast_sort,
     };
     fs::write(
         dir.join("config.json"),
@@ -112,6 +115,7 @@ pub fn load_config() -> Result<(Config, bool)> {
             default_podcast: Podcast::default(),
             default_mode: DefaultMode::default(),
             banner_style: BannerStyle::default(),
+            podcast_sort: PodcastSort::default(),
         };
         fs::write(&cfg_path, serde_json::to_string_pretty(&config_file)?)?;
         freshly_created = true;
@@ -142,6 +146,7 @@ pub fn load_config() -> Result<(Config, bool)> {
         default_podcast: cfg.default_podcast,
         default_mode: cfg.default_mode,
         banner_style: cfg.banner_style,
+        podcast_sort: cfg.podcast_sort,
     };
     config
         .podcasts
@@ -192,6 +197,21 @@ mod tests {
         assert_eq!(cfg.banner_style, BannerStyle::Ascii);
         let text = serde_json::to_string(&cfg).unwrap();
         assert!(text.contains("\"banner_style\":\"ascii\""), "{text}");
+    }
+
+    #[test]
+    fn podcast_sort_defaults_to_latest_and_round_trips_through_json() {
+        let cfg: ConfigFile =
+            serde_json::from_str(r#"{"download_dir_location": "/tmp/pods"}"#).unwrap();
+        assert_eq!(cfg.podcast_sort, PodcastSort::Latest);
+
+        let cfg: ConfigFile = serde_json::from_str(
+            r#"{"download_dir_location": "/tmp/pods", "podcast_sort": "manual"}"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.podcast_sort, PodcastSort::Manual);
+        let text = serde_json::to_string(&cfg).unwrap();
+        assert!(text.contains("\"podcast_sort\":\"manual\""), "{text}");
     }
 
     #[test]

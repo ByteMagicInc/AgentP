@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::ops::Range;
 
+use chrono::{DateTime, TimeZone};
 use ratatui::{
     Frame,
     layout::Rect,
@@ -13,6 +14,7 @@ use ratatui::{
 use unicode_width::UnicodeWidthStr;
 
 use crate::app::{App, hint_bar_toggle_key, hints};
+use crate::podcast::{format_display_date, parse_pub_datetime};
 
 use super::theme::*;
 
@@ -85,7 +87,7 @@ pub(super) fn scroll_to_show(focus: Range<usize>, height: u16) -> u16 {
     u16::try_from(offset).unwrap_or(u16::MAX)
 }
 
-/// Display width of every non-empty `format_date` result.
+/// Display width of the longest `format_date` result, a full calendar date.
 pub(super) const DATE_COLUMN_WIDTH: usize = 12;
 /// Blank columns kept between a row's text and its date column.
 pub(super) const DATE_COLUMN_GAP: usize = 2;
@@ -363,8 +365,32 @@ pub(super) fn render_centered_dialog(frame: &mut Frame, content: Line, border_co
     frame.render_widget(dialog, dialog_area);
 }
 
+/// Days after which a publish date is shown in full instead of as an age.
+const RELATIVE_DATE_DAYS: i64 = 30;
+
+/// A publish date as the lists show it: `Today`, `Yesterday`, `5 days ago` or
+/// `3 weeks ago` for the last month, then `Sep 10, 2025`. Empty when the date is
+/// missing or unreadable.
 pub(super) fn format_date(raw: Option<&str>) -> String {
-    crate::podcast::format_rfc2822_date(raw)
+    format_date_at(raw, chrono::Local::now())
+}
+
+/// [`format_date`] as of `now`, counting calendar days in `now`'s time zone. An
+/// episode dated in the future shows its full date.
+fn format_date_at<Tz: TimeZone>(raw: Option<&str>, now: DateTime<Tz>) -> String {
+    let Some(published) = parse_pub_datetime(raw) else {
+        return String::new();
+    };
+    let local_day = published.with_timezone(&now.timezone()).date_naive();
+    let days = (now.date_naive() - local_day).num_days();
+    match days {
+        _ if published > now => format_display_date(published.date_naive()),
+        0 => "Today".to_string(),
+        1 => "Yesterday".to_string(),
+        2..14 => format!("{days} days ago"),
+        14..=RELATIVE_DATE_DAYS => format!("{} weeks ago", days / 7),
+        _ => format_display_date(published.date_naive()),
+    }
 }
 
 /// Columns left for a row's text once a right-aligned date column is reserved,
@@ -661,13 +687,44 @@ mod tests {
     }
 
     #[test]
-    fn formatted_dates_match_the_reserved_column_width() {
-        for raw in [
-            "10 Sep 2026 10:00:00 +0000",
-            "2 May 2025 08:30:00 +0200",
-            "Mon, 31 Dec 2001 23:59:00 -0500",
+    fn formatted_dates_fit_the_reserved_column() {
+        let now = DateTime::parse_from_rfc3339("2026-03-31T12:00:00Z").unwrap();
+        for age in 0..400 {
+            let raw = (now - chrono::Duration::days(age)).to_rfc2822();
+            let width = format_date_at(Some(&raw), now).width();
+            assert!((1..=DATE_COLUMN_WIDTH).contains(&width), "{raw}");
+        }
+    }
+
+    #[test]
+    fn recent_dates_read_as_ages_and_older_ones_in_full() {
+        let now = DateTime::parse_from_rfc3339("2026-03-31T09:00:00-05:00").unwrap();
+        for (raw, shown) in [
+            ("Tue, 31 Mar 2026 01:00:00 -0500", "Today"),
+            ("Mon, 30 Mar 2026 23:00:00 -0500", "Yesterday"),
+            ("Sun, 29 Mar 2026 12:00:00 -0500", "2 days ago"),
+            ("Wed, 18 Mar 2026 12:00:00 -0500", "13 days ago"),
+            ("Tue, 17 Mar 2026 12:00:00 -0500", "2 weeks ago"),
+            ("Sun, 01 Mar 2026 12:00:00 -0500", "4 weeks ago"),
+            ("Sat, 28 Feb 2026 12:00:00 -0500", "Feb 28, 2026"),
+            ("Tue, 31 Mar 2026 20:00:00 +0900", "Today"),
+            ("Wed, 01 Apr 2026 00:30:00 +1300", "Today"),
+            ("Wed, 01 Apr 2026 09:00:00 -0500", "Apr 01, 2026"),
+            ("not a date", ""),
         ] {
-            assert_eq!(format_date(Some(raw)).width(), DATE_COLUMN_WIDTH, "{}", raw);
+            assert_eq!(format_date_at(Some(raw), now), shown, "{raw}");
+        }
+        assert_eq!(format_date_at(None, now), "");
+    }
+
+    #[test]
+    fn a_feed_date_at_the_edge_of_the_calendar_is_treated_as_unreadable() {
+        let now = DateTime::parse_from_rfc3339("2026-03-31T09:00:00+05:00").unwrap();
+        for raw in [
+            "31 Dec 262142 23:59:59 +0000",
+            "31 Dec 10000 23:59:59 +0000",
+        ] {
+            assert_eq!(format_date_at(Some(raw), now), "", "{raw}");
         }
     }
 

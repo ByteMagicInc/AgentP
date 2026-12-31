@@ -22,8 +22,8 @@ Pauses sample live output to preserve animation, then frames become looping GIFs
 
 The walkthroughs browse and select episodes, search Merge Conflict's episodes by word, date range and exclusion
 and jump to one by number, filter the command palette and visit configuration, and
-prepopulate The Pragmatic Engineer from its RSS feed after a URL that is not a
-feed shows why Prepopulate failed, and set Merge Conflict's playback speed and
+fill in The Pragmatic Engineer from its RSS feed after a URL that is not a
+feed shows why its metadata could not be used, and set Merge Conflict's playback speed and
 audio effects in its editor without saving. They never download audio or edit
 the user's configuration.
 """
@@ -182,6 +182,7 @@ class Terminal:
                 {
                     "download_dir_location": "~/Downloads/Podcasts",
                     "default_mode": "tui",
+                    "podcast_sort": "manual",
                 }
             )
         )
@@ -473,7 +474,7 @@ def palette():
 
 
 def add():
-    """Capture RSS prepopulation through the name, album, and artist steps."""
+    """Capture filling in RSS metadata through the name, album, and artist steps."""
     source = json.loads((ROOT / "example.podcasts.json").read_text())["podcasts"]
     feed = next(p["feed_url"] for p in source if p["name"] == "The Pragmatic Engineer")
     with Terminal(omit="The Pragmatic Engineer") as t:
@@ -486,10 +487,10 @@ def add():
         t.send(not_a_feed.encode())
         t.capture(700, expected=(not_a_feed,))
         t.send(b"\r")
-        t.capture(700, expected=("Manual", "Prepopulate"))
-        t.send(b"p")
-        t.wait_for(lambda: "Prepopulate failed" in t.text())
-        t.capture(2600, expected=("Prepopulate failed", "web page"))
+        t.capture(700, expected=("> 1  Use metadata from RSS feed", "Manual"))
+        t.send(b"\r")
+        t.wait_for(lambda: "Could not use the RSS feed" in t.text())
+        t.capture(2600, expected=("Could not use the RSS feed", "web page"))
         t.send(b"\x1b")
         t.send(b"\x7f" * len(not_a_feed))
         t.capture(500, expected=("Feed URL",))
@@ -498,8 +499,8 @@ def add():
             t.capture(150)
         t.capture(1000, expected=(feed,))
         t.send(b"\r")
-        t.capture(1500, expected=("Manual", "Prepopulate"))
-        t.send(b"p")
+        t.capture(1500, expected=("> 1  Use metadata from RSS feed", "Manual"))
+        t.send(b"\r")
         t.wait_for(
             lambda: "The Pragmatic Engineer" in t.text() and "Fetching" not in t.text()
         )

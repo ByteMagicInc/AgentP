@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
+use chrono::{DateTime, FixedOffset};
 use crossterm::event::KeyCode;
 use ratatui::widgets::ListState;
 
@@ -11,7 +12,7 @@ use crate::podcast::{
     Config, DownloadEvent, DownloadTarget, EpisodeInfo, FetchedFeed, Podcast, SearchEntry,
 };
 
-use super::add_podcast_wizard::{AddPodcastState, WIZARD_STEPS, WizardStepKind};
+use super::add_podcast_wizard::{AddPodcastState, WIZARD_STEPS, WizardMode, WizardStepKind};
 use super::commands::{COMMANDS, CommandPaletteState, palette_command_visible};
 
 /// Available screens in the application.
@@ -205,7 +206,7 @@ pub fn apply_list_jump(state: &mut ListState, len: usize, floor: usize, code: Ke
 }
 
 /// Number of items in the config menu.
-pub const CONFIG_MENU_ITEM_COUNT: usize = 11;
+pub const CONFIG_MENU_ITEM_COUNT: usize = 12;
 /// Total number of editable fields in the podcast editor.
 ///
 /// The editor and the add-podcast wizard address fields by position, so adding
@@ -295,7 +296,17 @@ pub struct PodcastEditorState {
 pub struct App {
     pub screen: Screen,
     pub config: Config,
+    /// The cursor's row in the podcast list. Rows follow `podcast_order`, so read
+    /// the podcast itself through [`App::selected_podcast_index`].
     pub podcast_list_state: ListState,
+    /// Indices into `config.podcasts` in the order the list shows them.
+    pub podcast_order: Vec<usize>,
+    /// Publish date of each feed's latest episode, keyed by `feed_url`. Unlike
+    /// `latest_episodes` it outlives a refresh, so the sorted list keeps its order.
+    pub latest_dates: HashMap<String, DateTime<FixedOffset>>,
+    /// Whether a sort keeps the cursor on its podcast. The first key press or the
+    /// launch sort turns it on; until then the cursor stays on the first row.
+    pub sort_follows_cursor: bool,
     pub latest_episodes: Vec<Option<(String, Option<String>)>>,
     pub download_progress: DownloadProgress,
     pub should_quit: bool,
@@ -370,6 +381,9 @@ impl App {
             screen: Screen::PodcastList,
             config,
             podcast_list_state: list_state,
+            podcast_order: (0..podcast_count).collect(),
+            latest_dates: HashMap::new(),
+            sort_follows_cursor: false,
             latest_episodes: vec![None; podcast_count],
             download_progress: DownloadProgress::new(),
             should_quit: false,
@@ -425,6 +439,7 @@ impl App {
                 text_buffer: String::new(),
                 loading_feed_info: false,
                 mode_select: false,
+                mode_choice: WizardMode::default(),
                 feed_error: None,
             },
             pending_open_folder: None,
@@ -474,9 +489,10 @@ impl App {
         }
     }
 
-    /// Index of the currently highlighted podcast in the list.
+    /// Index into `config.podcasts` of the highlighted podcast, whatever the sort.
     pub fn selected_podcast_index(&self) -> usize {
-        self.podcast_list_state.selected().unwrap_or(0)
+        let row = self.podcast_list_state.selected().unwrap_or(0);
+        self.podcast_order.get(row).copied().unwrap_or(row)
     }
 
     /// Name of the currently highlighted podcast.
@@ -486,7 +502,7 @@ impl App {
 
     /// Navigate one podcast up in the list.
     pub fn move_up(&mut self) {
-        let i = self.selected_podcast_index();
+        let i = self.podcast_list_state.selected().unwrap_or(0);
         if i > 0 {
             self.podcast_list_state.select(Some(i - 1));
         }
@@ -494,7 +510,7 @@ impl App {
 
     /// Navigate one podcast down in the list.
     pub fn move_down(&mut self) {
-        let i = self.selected_podcast_index();
+        let i = self.podcast_list_state.selected().unwrap_or(0);
         if i < self.config.podcasts.len().saturating_sub(1) {
             self.podcast_list_state.select(Some(i + 1));
         }
@@ -737,6 +753,7 @@ pub(crate) fn test_app_one_podcast() -> App {
         default_podcast: Podcast::default(),
         default_mode: crate::podcast::DefaultMode::default(),
         banner_style: crate::podcast::BannerStyle::default(),
+        podcast_sort: crate::podcast::PodcastSort::default(),
     };
     App::new(config, None)
 }
@@ -764,6 +781,7 @@ mod tests {
             default_podcast: Podcast::default(),
             default_mode: crate::podcast::DefaultMode::default(),
             banner_style: crate::podcast::BannerStyle::default(),
+            podcast_sort: crate::podcast::PodcastSort::default(),
         };
         App::new(config, None)
     }

@@ -4,15 +4,18 @@
 //! A query is words and `"quoted phrases"`, and an episode matches when every
 //! term does; a `-` before a term excludes episodes that match it. A word or
 //! phrase matches anywhere in the title, the description, or the publish date
-//! as the list shows it (`Sep 10, 2025`, plus the full month name). A term
-//! written as a date matches episodes published in that period: month first
+//! written out (`Sep 10, 2025`, plus the full month name), even where the list
+//! shows a relative date such as `3 days ago`. A term
+//! written as a date matches episodes published in that period, and those whose
+//! title or description contains it as typed: month first
 //! with slashes or dashes (`9/10/2025`, `09-10-2025`, `9/2025`, and `9/10` for
 //! that day in any year) or year first (`2025-09-10`, `2025-09`). `#500` and
 //! `#100-120` match episode numbers. `since:`, `until:`, `after:` and
 //! `before:` take the same dates, a bare year, or a relative day (`today`,
-//! `yesterday`, `30d`, `2w`, `6m`, `1y`) and bound the publish date.
+//! `yesterday`, `30d`, `2w`, `6m`, `1y`) and bound the publish date,
+//! so they never match an episode whose date is missing or unreadable.
 
-use chrono::{Datelike, Months, NaiveDate};
+use chrono::{DateTime, Datelike, FixedOffset, Months, NaiveDate};
 use memchr::memmem;
 
 use super::EpisodeInfo;
@@ -42,18 +45,18 @@ pub fn format_display_date(date: NaiveDate) -> String {
     format!("{month} {:02}, {:04}", date.day(), date.year())
 }
 
-/// Parse an RFC 2822 publish date into its feed-local `NaiveDate`.
-pub fn parse_pub_date(raw: Option<&str>) -> Option<NaiveDate> {
-    raw.and_then(|s| chrono::DateTime::parse_from_rfc2822(s).ok())
-        .map(|dt| dt.date_naive())
+/// Parse an RFC 2822 publish date, keeping its time and the feed's offset.
+///
+/// A year past 9999 counts as unreadable: the feed is untrusted, and converting a
+/// date at the edge of chrono's range to another time zone panics.
+pub fn parse_pub_datetime(raw: Option<&str>) -> Option<DateTime<FixedOffset>> {
+    raw.and_then(|s| DateTime::parse_from_rfc2822(s).ok())
+        .filter(|published| (0..=9999).contains(&published.year()))
 }
 
-/// Format an optional RFC 2822 publish date as `Sep 10, 2025`, or empty if
-/// missing or unreadable.
-pub fn format_rfc2822_date(raw: Option<&str>) -> String {
-    parse_pub_date(raw)
-        .map(format_display_date)
-        .unwrap_or_default()
+/// Parse an RFC 2822 publish date into its feed-local `NaiveDate`.
+pub fn parse_pub_date(raw: Option<&str>) -> Option<NaiveDate> {
+    parse_pub_datetime(raw).map(|published| published.date_naive())
 }
 
 /// A stretch of the calendar named by a date term.
@@ -159,15 +162,13 @@ pub fn parse_date_period(text: &str, allow_year: bool) -> Option<DatePeriod> {
     }
 }
 
-/// An episode's searchable text and pre-formatted display date, computed once
-/// when the list loads.
+/// An episode's searchable text and date, computed once when the list loads.
 #[derive(Clone, Debug)]
 pub struct SearchEntry {
     feed_index: usize,
     text: String,
     date: Option<NaiveDate>,
     date_text: String,
-    display_date: String,
 }
 
 impl SearchEntry {
@@ -178,33 +179,26 @@ impl SearchEntry {
         append_lowercased(&mut text, &episode.description);
 
         let date = parse_pub_date(episode.pub_date.as_deref());
-        let (display_date, date_text) = match (date, episode.pub_date.as_deref()) {
+        let date_text = match (date, episode.pub_date.as_deref()) {
             (Some(d), _) => {
                 let short = SHORT_MONTHS[d.month0() as usize];
-                let searchable = format!(
+                format!(
                     "{} {:02}, {:04} {}",
                     short.to_ascii_lowercase(),
                     d.day(),
                     d.year(),
                     LOWER_FULL_MONTHS[d.month0() as usize]
-                );
-                (format_display_date(d), searchable)
+                )
             }
-            (None, Some(raw)) => (String::new(), raw.to_lowercase()),
-            (None, None) => (String::new(), String::new()),
+            (None, Some(raw)) => raw.to_lowercase(),
+            (None, None) => String::new(),
         };
         SearchEntry {
             feed_index: episode.feed_index,
             text,
             date,
             date_text,
-            display_date,
         }
-    }
-
-    /// Pre-formatted publish date (`Sep 10, 2025`) or empty when missing/unparsable.
-    pub fn display_date(&self) -> &str {
-        &self.display_date
     }
 }
 

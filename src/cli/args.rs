@@ -2,7 +2,7 @@
 
 use clap::{ArgGroup, Args, Parser, Subcommand};
 
-use crate::podcast::{BannerStyle, DefaultMode, PlaybackSpeed, SimultaneousDownloads};
+use crate::podcast::{BannerStyle, DefaultMode, PlaybackSpeed, PodcastSort, SimultaneousDownloads};
 
 #[derive(Parser)]
 #[command(
@@ -270,6 +270,12 @@ pub struct ConfigSetArgs {
         help = "Set the TUI banner wordmark (joined or ascii)"
     )]
     pub banner_style: Option<BannerStyle>,
+    #[arg(
+        long,
+        value_enum,
+        help = "Set the TUI podcast list order: latest (newest episode first) or manual"
+    )]
+    pub podcast_sort: Option<PodcastSort>,
     #[arg(
         long,
         value_name = "SPEED",

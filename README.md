@@ -29,7 +29,7 @@
 | | |
 |---|---|
 | **Interactive or automated**<br>Choose episodes in the TUI or script repeatable downloads with the CLI. | **Library-ready metadata**<br>Control album, artist, title, artwork, filenames, and numeric prefixes. |
-| **Any RSS podcast**<br>Add a feed manually or let AgentP prepopulate its channel metadata. | **Flexible selection**<br>Download specific episodes, the latest or oldest N, or the complete feed. |
+| **Any RSS podcast**<br>Let AgentP fill in the details from the RSS feed, or add them yourself. | **Flexible selection**<br>Download specific episodes, the latest or oldest N, or the complete feed. |
 | **Fast command palette**<br>Press `Ctrl+K` to find actions without memorizing every shortcut. | **Runs everywhere**<br>One Rust binary for macOS, Linux, and Windows with a built-in Dracula theme. |
 
 ## Installation
@@ -106,7 +106,7 @@ cmd /c 'agentp skill > "%USERPROFILE%\.claude\skills\agentp\SKILL.md"'
 ### Add a podcast from its RSS feed
 
 <p align="center">
-  <img src="docs/assets/add-from-feed.gif" alt="Prepopulate explaining that a non-feed URL returned a web page, then adding The Pragmatic Engineer from its RSS feed and prepopulating its name, album, and artist" width="1572">
+  <img src="docs/assets/add-from-feed.gif" alt="The add-podcast dialog explaining that a non-feed URL returned a web page, then adding The Pragmatic Engineer with its name, album, and artist filled in from its RSS feed" width="1572">
 </p>
 
 ### Speed up episodes and trim their silences
@@ -165,12 +165,17 @@ Available on the podcast list, episode select, podcast picker, config menu, and 
 |---|---|
 | `j` / `↓`, `k` / `↑` | Move selection |
 | `Enter` | Open episode list |
-| `Shift+↑` / `Shift+↓` | Reorder podcasts |
+| `s` | Sort (latest update first/manual order); the choice is saved as [`podcast_sort`](#configuration) |
+| `Shift+↑` / `Shift+↓` | Reorder podcasts (manual order only) |
 | `r` | Refresh feeds |
 | `e` | Edit selected podcast |
 | `o` | Open selected podcast folder |
 | `c` | Config menu |
 | `D` | Delete selected podcast; confirm with `y` or `D`, cancel with `Esc` |
+
+The list opens with the podcast that has the newest episode first. It sorts once every feed has answered, or after 5 seconds without the slow ones and again when they finish. A podcast's newest episode is the first one its feed lists, so a feed that lists its oldest episode first is sorted by that old date. Podcasts whose latest date is unknown come last. Sorting never changes your saved order: each row keeps the number `podcast list` and `--podcast` use.
+
+Here and in the episode list, dates from the last 30 days read as `Today`, `Yesterday`, `5 days ago` or `3 weeks ago`; older ones are written out, such as `Sep 10, 2025`.
 
 Deleting is the one confirmation that does not take `Enter`. `Enter` opens a podcast on this screen, and removing one cannot be undone.
 
@@ -194,7 +199,7 @@ Every row starts with its episode number, the same numbering `--episodes` uses: 
 
 | Term | Matches | Examples |
 |---|---|---|
-| A word | The title, the description, or the date as the list shows it, including the full month name | `copilot`, `sep`, `september`, `2025` |
+| A word | The title, the description, or the full date (`Sep 10, 2025`, also with the full month name), even where the list shows `3 days ago` | `copilot`, `sep`, `september`, `2025` |
 | A `"phrase"` | Those words together, in that order; it narrows while you type it, before the closing quote | `"github copilot"` |
 | `-` before a term | Episodes that do **not** match it | `-intro`, `-"live show"`, `-11/2026` |
 | A date | Episodes published that day. With slashes or dashes the month comes first (`11/2/2026` is November 2); a four-digit year at the front reads year, month, day (ISO). Leading zeros are optional | `11/2/2026`, `11-02-2026`, `2026-11-02` |
@@ -231,12 +236,12 @@ A relative day counts back from today: `today`, `yesterday`, or a number of days
 
 ### Config menu
 
-The menu has eleven rows: **Add New Podcast**, **Download Folder**, **Default Mode**, **Banner Style**, **New Podcast Defaults**, **Edit Existing Podcasts**, **Open Config File**, **Open Podcasts Config File**, **Open Download Folder**, **About AgentP**, and **Report Issue**.
+The menu has twelve rows: **Add New Podcast**, **Download Folder**, **Default Mode**, **Banner Style**, **Podcast Sort**, **New Podcast Defaults**, **Edit Existing Podcasts**, **Open Config File**, **Open Podcasts Config File**, **Open Download Folder**, **About AgentP**, and **Report Issue**.
 
 | Key | Action |
 |---|---|
 | `j` / `↓`, `k` / `↑` | Move selection |
-| `Enter` | Activate the row (edit the folder path, toggle `tui`/`cli`, open an editor, or open a file or folder) |
+| `Enter` | Activate the row (edit the folder path, switch a setting such as `tui`/`cli`, open an editor, or open a file or folder) |
 | `r` on **Download Folder** | Reset the download folder to the built-in default |
 | `Enter` / `Esc` while editing the path | Confirm or cancel the new folder path |
 | `y` / `Enter`, `Esc` | Answer a confirmation dialog |
@@ -247,8 +252,9 @@ The menu has eleven rows: **Add New Podcast**, **Download Folder**, **Default Mo
 | Key | Action |
 |---|---|
 | `Enter` on Feed URL | Open the mode selector |
-| `1` / `m` | Manual — fill every field yourself |
-| `2` / `p` / `Enter` | Prepopulate from feed — fetches the channel title, album, and artist |
+| `j` / `↓`, `k` / `↑`, `Enter` in the mode selector | Move and select; **Use metadata from RSS feed** starts highlighted |
+| `1` / `p` | Use metadata from RSS feed — fetches the channel title, album, and artist |
+| `2` / `m` | Manual — fill every field yourself |
 | `Enter` | Next step (the last step saves the podcast) |
 | `Tab` / `↓` / `j` on a yes/no or numeric step | Next step |
 | `↑` / `k` / `Backspace` on a yes/no or numeric step | Previous step |
@@ -317,6 +323,7 @@ agentp config show
 agentp config set --download-dir ~/Podcasts
 agentp config set --default-mode cli
 agentp config set --banner-style ascii
+agentp config set --podcast-sort manual
 agentp config set --default-playback-speed 1.5
 agentp config set --default-simultaneous-downloads 2
 agentp config set --default-trim-silences true --default-level-volume true --default-mark-speed true
@@ -335,10 +342,12 @@ agentp skill
 
 Config lives under `$HOME/.config/AgentP/` (or `%USERPROFILE%\.config\AgentP\` on Windows). `agentp config path` prints the directory.
 
-- `config.json` — download folder, the `default_podcast` template, `default_mode` (`tui` or `cli`), and `banner_style` (`joined` or `ascii`)
+- `config.json` — download folder, the `default_podcast` template, `default_mode` (`tui` or `cli`), `banner_style` (`joined` or `ascii`), and `podcast_sort` (`latest` or `manual`)
 - `podcasts.json` — your podcast list, as `{ "podcasts": [ ... ] }`
 
 `banner_style` picks the TUI banner wordmark: `joined` (the default) draws the letters with box-drawing characters and needs a terminal that draws those itself, such as Windows Terminal or kitty; `ascii` is the plain fallback for terminals that leave gaps between the strokes, Warp among them.
+
+`podcast_sort` orders the TUI podcast list: `latest` (the default) puts the podcast with the newest episode first; `manual` keeps the order of `podcasts.json`. `s` on the podcast list and **Podcast Sort** in the config menu switch it.
 
 ### Per-podcast options (`podcasts.json`)
 
@@ -365,7 +374,7 @@ Each entry in `podcasts.json` has the same shape as `default_podcast` plus its i
 | `trim_silences` | `--trim-silences` | Shorten pauses longer than about 0.6 s to about 0.6 s, like a podcast app's smart speed; works at any speed. Re-encodes to MP3 with ffmpeg |
 | `level_volume` | `--level-volume` | Even out loud and quiet stretches so every voice is easy to hear. Re-encodes to MP3 with ffmpeg |
 | `mark_speed` | `--mark-speed` | Append the speed to the file name and the written title tag, such as `Episode (1.5x)`; applies only when `playback_speed` is not `1.0`, and the TUI shows it only then |
-| `simultaneous_downloads` | `--simultaneous-downloads` | Episodes to download at once, `1` to `30` (default `3`). AgentP also follows a [request limit the host announces](#download-layout) when it resets within 5 minutes. Lower it if you get `429 Too Many Requests`, which also makes AgentP download one at a time for the rest of that run |
+| `simultaneous_downloads` | `--simultaneous-downloads` | Episodes to download at once, `1` to `30`. New podcasts start at `1`; an entry without this field uses `3`. AgentP also follows a [request limit the host announces](#download-layout) when it resets within 5 minutes. Lower it if you get `429 Too Many Requests`, which also makes AgentP download one at a time for the rest of that run |
 
 > [!NOTE]
 > Older configs that use `override_*`, `leading_zeros_to_title`, `remove_image`, or `create_new_tags` still load. AgentP rewrites them with the current key names the next time it saves.
@@ -387,7 +396,7 @@ Downloads are organized by album name, which falls back to the podcast name when
 
 By default an episode keeps the format the feed serves, so a feed that mixes formats, as Latent Space does, gives you some `<episode>.m4a` files. Turn on `convert_to_mp3` and every episode lands as `.mp3` once its conversion succeeds. It still keeps its original format when ffmpeg is missing, when the conversion fails, or when AgentP cannot identify the file's format.
 
-AgentP downloads up to `simultaneous_downloads` episodes at once (3 by default) and streams each one to disk. When audio responses announce the host's request quota (`RateLimit`, or `RateLimit-Remaining`, `X-RateLimit-Remaining` or `X-Rate-Limit-Remaining` with the matching `Reset` header), AgentP holds new requests once the quota is used up, until it resets, so it is not refused; it ignores a quota that resets more than 5 minutes later. Few podcast hosts announce one. When the host answers HTTP 429, or 503 with a non-zero `Retry-After`, the whole batch waits, then continues one episode at a time. The wait is the response's `Retry-After`, or the time until its announced quota resets, or 2 seconds doubling with each retry when it has neither, and an episode is retried up to 5 times. If a 429 outlasts those retries, or either response asks for a wait of more than 5 minutes, AgentP sends no more requests and the remaining episodes fail with that reason; run the download again later. A 503 without a non-zero `Retry-After` is retried twice for that episode alone. Any other non-2xx status, or a 503 that outlasts its retries, fails only that episode.
+AgentP downloads up to `simultaneous_downloads` episodes at once (1 for new podcasts) and streams each one to disk. When audio responses announce the host's request quota (`RateLimit`, or `RateLimit-Remaining`, `X-RateLimit-Remaining` or `X-Rate-Limit-Remaining` with the matching `Reset` header), AgentP holds new requests once the quota is used up, until it resets, so it is not refused; it ignores a quota that resets more than 5 minutes later. Few podcast hosts announce one. When the host answers HTTP 429, or 503 with a non-zero `Retry-After`, the whole batch waits, then continues one episode at a time. The wait is the response's `Retry-After`, or the time until its announced quota resets, or 2 seconds doubling with each retry when it has neither, and an episode is retried up to 5 times. If a 429 outlasts those retries, or either response asks for a wait of more than 5 minutes, AgentP sends no more requests and the remaining episodes fail with that reason; run the download again later. A 503 without a non-zero `Retry-After` is retried twice for that episode alone. Any other non-2xx status, or a 503 that outlasts its retries, fails only that episode.
 
 For MP3s that need no conversion or effects, AgentP can update ID3 tags as it writes the file. When ffmpeg re-encodes an episode, it applies your tag and artwork settings in the same pass. AgentP normally runs one fewer ffmpeg job than the number of available CPU cores, with a minimum of 1 and a maximum of 12.
 

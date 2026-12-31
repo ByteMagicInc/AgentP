@@ -45,6 +45,44 @@ impl fmt::Display for BannerStyle {
     }
 }
 
+/// The order the TUI's podcast list shows.
+///
+/// `Latest` puts the podcast with the newest episode first; `Manual` keeps the
+/// order of `podcasts.json`, which `Shift+↑/↓` rearranges.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum PodcastSort {
+    #[default]
+    Latest,
+    Manual,
+}
+
+impl PodcastSort {
+    pub fn toggle(self) -> Self {
+        match self {
+            PodcastSort::Latest => PodcastSort::Manual,
+            PodcastSort::Manual => PodcastSort::Latest,
+        }
+    }
+
+    /// The hint bar's name for this order.
+    pub fn label(self) -> &'static str {
+        match self {
+            PodcastSort::Latest => "Latest first",
+            PodcastSort::Manual => "Manual order",
+        }
+    }
+}
+
+impl fmt::Display for PodcastSort {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PodcastSort::Latest => write!(f, "latest"),
+            PodcastSort::Manual => write!(f, "manual"),
+        }
+    }
+}
+
 /// A single podcast with its feed URL, naming, and tag-override settings.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Podcast {
@@ -107,7 +145,10 @@ pub struct Podcast {
     pub mark_speed: bool,
     /// How many episodes of this podcast download at the same time. A host that
     /// rate limits brings it down to one for the rest of that batch.
-    #[serde(default)]
+    ///
+    /// New podcasts start at 1, from `default.config.json`. A saved podcast without
+    /// the setting predates it and keeps [`SimultaneousDownloads::WHEN_UNSET`].
+    #[serde(default = "SimultaneousDownloads::when_unset")]
     pub simultaneous_downloads: SimultaneousDownloads,
 }
 
@@ -408,6 +449,13 @@ pub struct SimultaneousDownloads(u8);
 impl SimultaneousDownloads {
     pub const MIN: Self = Self(1);
     pub const MAX: Self = Self(30);
+    /// What a saved podcast that does not name a count uses, so lowering the
+    /// default for new podcasts leaves existing ones alone.
+    pub const WHEN_UNSET: Self = Self(3);
+
+    fn when_unset() -> Self {
+        Self::WHEN_UNSET
+    }
 
     pub fn get(self) -> u32 {
         self.0.into()
@@ -435,16 +483,10 @@ impl SimultaneousDownloads {
     }
 }
 
-impl Default for SimultaneousDownloads {
-    fn default() -> Self {
-        Self(3)
-    }
-}
-
 impl From<f64> for SimultaneousDownloads {
     fn from(value: f64) -> Self {
         if !value.is_finite() {
-            return Self::default();
+            return Self::WHEN_UNSET;
         }
         Self(value.round().clamp(Self::MIN.0.into(), Self::MAX.0.into()) as u8)
     }
@@ -484,6 +526,8 @@ pub struct Config {
     pub default_mode: DefaultMode,
     #[serde(default)]
     pub banner_style: BannerStyle,
+    #[serde(default)]
+    pub podcast_sort: PodcastSort,
 }
 
 /// Metadata for a single episode parsed from an RSS feed.
@@ -598,16 +642,13 @@ mod tests {
     }
 
     #[test]
-    fn default_config_json_agrees_with_the_serde_default() {
+    fn default_config_json_holds_the_new_podcast_defaults() {
         let template: serde_json::Value =
             serde_json::from_str(include_str!("../../default.config.json")).unwrap();
 
         assert_eq!(template["convert_to_mp3"], serde_json::Value::Bool(false));
         assert_eq!(template["playback_speed"], serde_json::json!(1.0));
-        assert_eq!(
-            template["simultaneous_downloads"],
-            serde_json::json!(SimultaneousDownloads::default())
-        );
+        assert_eq!(template["simultaneous_downloads"], serde_json::json!(1));
         for effect in ["trim_silences", "level_volume", "mark_speed"] {
             assert_eq!(template[effect], serde_json::Value::Bool(false), "{effect}");
         }
@@ -723,7 +764,8 @@ mod tests {
         }
         assert_eq!(SimultaneousDownloads::parse("30").unwrap().get(), 30);
         let mut podcast = Podcast::default();
-        assert!(podcast.step_field(18, 1));
+        assert_eq!(podcast.field_stepper(18), "1", "new podcasts download one");
+        assert!(podcast.step_field(18, 3));
         assert_eq!(podcast.field_stepper(18), "4");
         podcast.step_field(18, -10);
         assert_eq!(podcast.simultaneous_downloads, SimultaneousDownloads::MIN);

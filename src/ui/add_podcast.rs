@@ -10,7 +10,7 @@ use ratatui::{
 
 use super::theme::*;
 use super::widgets::*;
-use crate::app::{App, WIZARD_STEPS, WizardStepKind};
+use crate::app::{App, WIZARD_STEPS, WizardMode, WizardStepKind};
 
 pub(super) fn draw_add_podcast(frame: &mut Frame, app: &mut App) {
     let step = app.add_podcast.step;
@@ -213,19 +213,36 @@ pub(super) fn draw_add_podcast(frame: &mut Frame, app: &mut App) {
     frame.render_widget(body, chunks[1]);
 
     if app.add_podcast.mode_select {
-        render_mode_select_overlay(frame, app.add_podcast.feed_error.as_deref());
+        render_mode_select_overlay(
+            frame,
+            app.add_podcast.mode_choice,
+            app.add_podcast.feed_error.as_deref(),
+        );
     }
 
     let status = Paragraph::new(hint_lines).block(status_bar_block());
     frame.render_widget(status, chunks[2]);
 }
 
-fn render_mode_select_overlay(frame: &mut Frame, feed_error: Option<&str>) {
+fn mode_choice_line(number: &str, label: &str, selected: bool) -> Line<'static> {
+    let (marker, row) = if selected {
+        ("> ", Style::default().bg(SELECTED_BG).fg(HIGHLIGHT).bold())
+    } else {
+        ("  ", Style::default().fg(TEXT))
+    };
+    Line::from(vec![
+        Span::styled(marker, row),
+        Span::styled(format!("{number}  "), row.fg(ORANGE).bold()),
+        Span::styled(format!("{label} "), row),
+    ])
+}
+
+fn render_mode_select_overlay(frame: &mut Frame, choice: WizardMode, feed_error: Option<&str>) {
     let area = frame.area();
     let width = (area.width * 60 / 100).max(44).min(area.width);
     let text_width = usize::from(width.saturating_sub(4)).max(1);
     let error_lines = feed_error
-        .map(|error| wrap_words(&format!("Prepopulate failed: {error}"), text_width))
+        .map(|error| wrap_words(&format!("Could not use the RSS feed: {error}"), text_width))
         .unwrap_or_default();
     let error_rows = u16::try_from(error_lines.len()).unwrap_or(u16::MAX);
     let extra = if error_rows > 0 { error_rows + 1 } else { 0 };
@@ -242,15 +259,12 @@ fn render_mode_select_overlay(frame: &mut Frame, feed_error: Option<&str>) {
             Style::default().fg(TEXT),
         )),
         Line::from(vec![]),
-        Line::from(vec![
-            Span::styled("  1  ", Style::default().fg(ORANGE).bold()),
-            Span::styled("Manual", Style::default().fg(TEXT)),
-        ]),
-        Line::from(vec![
-            Span::styled("  2  ", Style::default().fg(ORANGE).bold()),
-            Span::styled("Prepopulate from feed", Style::default().fg(TEXT)),
-            Span::styled("  (experimental)", Style::default().fg(TEXT_DIM).italic()),
-        ]),
+        mode_choice_line(
+            "1",
+            "Use metadata from RSS feed",
+            choice == WizardMode::Feed,
+        ),
+        mode_choice_line("2", "Manual", choice == WizardMode::Manual),
     ];
 
     if !error_lines.is_empty() {
@@ -279,6 +293,19 @@ mod tests {
     use super::super::drawn_rows;
     use crate::app::{WIZARD_STEPS, test_app_one_podcast};
     use crate::podcast::PlaybackSpeed;
+
+    #[test]
+    fn the_feed_choice_is_listed_first_and_highlighted() {
+        let mut app = test_app_one_podcast();
+        app.enter_add_podcast();
+        app.add_podcast.text_buffer = "https://example.com/feed".into();
+        assert!(app.add_podcast_enter_mode_select());
+        let text = drawn_rows(80, 24, |frame| super::draw_add_podcast(frame, &mut app)).join("\n");
+        let feed = text.find("> 1  Use metadata from RSS feed").unwrap();
+        let manual = text.find("  2  Manual").unwrap();
+        assert!(feed < manual);
+        assert!(!text.contains("experimental"));
+    }
 
     #[test]
     fn every_step_scrolls_into_view_on_a_small_terminal() {

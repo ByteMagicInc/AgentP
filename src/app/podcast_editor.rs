@@ -41,7 +41,11 @@ impl App {
         );
     }
 
+    /// Swap the selected podcast with the one above it, in manual order only.
     pub fn move_podcast_up(&mut self) -> Result<()> {
+        if !self.podcasts_in_manual_order() {
+            return Ok(());
+        }
         let i = self.selected_podcast_index();
         if i > 0 && i < self.config.podcasts.len() {
             self.config.podcasts.swap(i, i - 1);
@@ -54,7 +58,11 @@ impl App {
         Ok(())
     }
 
+    /// Swap the selected podcast with the one below it, in manual order only.
     pub fn move_podcast_down(&mut self) -> Result<()> {
+        if !self.podcasts_in_manual_order() {
+            return Ok(());
+        }
         let i = self.selected_podcast_index();
         if i + 1 < self.config.podcasts.len() {
             self.config.podcasts.swap(i, i + 1);
@@ -78,17 +86,13 @@ impl App {
         if let Some(i) = self.podcast_delete_pending
             && i < self.config.podcasts.len()
         {
+            let row = self.podcast_list_state.selected().unwrap_or(0);
             let mut next = self.config.clone();
             next.podcasts.remove(i);
             save_config(&next)?;
             self.config = next;
-            let new_len = self.config.podcasts.len();
-            self.latest_episodes = vec![None; new_len];
-            let mut s = ListState::default();
-            if new_len > 0 {
-                s.select(Some(i.min(new_len - 1)));
-            }
-            self.podcast_list_state = s;
+            self.latest_episodes = vec![None; self.config.podcasts.len()];
+            self.rebuild_podcast_order_at_row(row);
         }
         self.podcast_delete_pending = None;
         Ok(())
@@ -339,9 +343,7 @@ impl App {
         save_config(&self.config)?;
         let count = self.config.podcasts.len();
         self.latest_episodes = vec![None; count];
-        let mut ls = ListState::default();
-        ls.select(Some(0));
-        self.podcast_list_state = ls;
+        self.rebuild_podcast_order_at_row(0);
         self.podcast_editor_go_back();
         Ok(())
     }
@@ -429,14 +431,14 @@ mod tests {
         let mut app = editor_on(PODCAST_FIELD_SIMULTANEOUS_DOWNLOADS);
         app.podcast_editor_step_field(2);
         let count = |app: &App| app.podcast_editor.working_copy.simultaneous_downloads.get();
-        assert_eq!(count(&app), 5);
+        assert_eq!(count(&app), 3);
         assert!(app.podcast_editor.dirty);
 
         app.podcast_editor_restore_default();
-        assert_eq!(count(&app), 3);
+        assert_eq!(count(&app), 1);
         app.podcast_editor_step_field(2);
         app.podcast_editor_reset_all_defaults();
-        assert_eq!(count(&app), 3);
+        assert_eq!(count(&app), 1);
     }
 
     #[test]

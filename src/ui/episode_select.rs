@@ -172,12 +172,8 @@ pub(super) fn draw_episode_select(frame: &mut Frame, app: &mut App) {
                     Style::default().fg(GAUGE_FG).add_modifier(Modifier::BOLD)
                 };
 
-                let display_date = app
-                    .episode_search_index
-                    .get(i)
-                    .map(|entry| entry.display_date())
-                    .unwrap_or("");
-                let row = episode_row(&ep.title, display_date, text_width);
+                let display_date = format_date(ep.pub_date.as_deref());
+                let row = episode_row(&ep.title, &display_date, text_width);
 
                 let number = format!("{:>width$} ", ep.feed_index, width = number_digits);
 
@@ -404,7 +400,7 @@ mod tests {
     use ratatui::{Terminal, backend::TestBackend, buffer::Buffer};
 
     use crate::app::Screen;
-    use crate::podcast::{BannerStyle, Config, DefaultMode, EpisodeInfo, Podcast};
+    use crate::podcast::{BannerStyle, Config, DefaultMode, EpisodeInfo, Podcast, PodcastSort};
 
     use super::*;
 
@@ -422,6 +418,7 @@ mod tests {
             default_podcast: Podcast::default(),
             default_mode: DefaultMode::default(),
             banner_style: BannerStyle::default(),
+            podcast_sort: PodcastSort::default(),
         };
         let mut app = App::new(config, None);
         app.screen = Screen::EpisodeSelect;
