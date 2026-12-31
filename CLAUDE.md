@@ -40,7 +40,7 @@ Screens are the `Screen` enum in `app/state.rs`. Downloads run **PodcastList →
 `app/keymap.rs` is the single source of truth for key bindings; read its module doc and the `Binding` and `KeyContext` docs before touching one. What they leave out:
 
 - **Two guards diverge on purpose.** `enabled` decides whether keys dispatch; `hint_when` decides whether the hint shows. The editor's `Space Toggle` is hinted always but dispatches only on a bool field; the wizard's `Backspace` always dispatches (deleting a character, or stepping back on an empty buffer) but is hinted only past the first step. One predicate for both breaks one of them.
-- **Overlays keep the bar underneath.** `App::key_context` includes the delete prompt and the folder and directory confirmations so they can rebind keys; `App::hint_context` maps them back to the screen underneath. Only the editor's discard confirmation and the wizard's Manual/Prepopulate overlay replace the bar.
+- **Overlays keep the bar underneath.** `App::key_context` includes the delete prompt and the folder and directory confirmations so they can rebind keys; `App::hint_context` maps them back to the screen underneath. Only the editor's discard confirmation and the wizard's feed metadata/Manual overlay replace the bar.
 - **`GLOBALS` resolve first:** `Ctrl+C` and `Ctrl+K` always, `q` and `?`/`.` only when `not_typing`, which is why `Ctrl+K` opens the palette from inside a text field. Contexts still list `&QUIT` and `&COMMAND_PALETTE` to place their hints.
 - **Some keys never reach the keymap.** `tui.rs` handles them first: the list jumps (`Home`/`g`, `End`/`G`, `PageUp`/`PageDown`, through `apply_list_jump`), a digit on the episode list, and the command palette's own keys, because its list is driven by the filter. The duplicate-key test cannot see these, so check them before binding a key.
 - Golden tests pin each hint context's `(key, label)` sequence. Update the golden when a hint change is intended.
@@ -52,6 +52,14 @@ Entries are `COMMANDS` in `app/commands.rs`. A `shortcut` is an optional `&'stat
 ### Quitting
 
 Every quit path calls `App::request_quit` (`q`, the palette's **Quit**), which does nothing while a download runs, or `request_force_quit` (`Ctrl+C`), which quits mid-download; both hold the unsaved-editor guard. The loop exits on `should_quit` alone.
+
+### Podcast list order
+
+`config.podcasts` always holds the saved order, which numbers `--podcast` and the rows; `podcast_sort` changes only the view. `App::podcast_order` maps each row to an index into it, and `podcast_list_state` holds a **row**.
+
+- Read the podcast under the cursor through `selected_podcast_index()`; indexing `config.podcasts` by row picks the wrong podcast, and a download then uses its folder and settings.
+- Code that adds, removes or replaces podcasts calls `rebuild_podcast_order` or `rebuild_podcast_order_at_row`.
+- Rows re-sort when `LatestUpdate::Settled` arrives, not per feed, using `latest_dates`, which outlives the `latest_episodes` reset on refresh.
 
 ### Episode search and jump
 

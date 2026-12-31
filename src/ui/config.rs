@@ -51,11 +51,12 @@ pub(super) fn draw_config(frame: &mut Frame, app: &mut App) {
         String::new()
     };
 
-    let menu_labels: [&str; 11] = [
+    let menu_labels: [&str; 12] = [
         "  Add New Podcast         ",
         "  Download Folder         ",
         "  Default Mode:           ",
         "  Banner Style:           ",
+        "  Podcast Sort:           ",
         "  New Podcast Defaults    ",
         "  Edit Existing Podcasts ",
         "  Open Config File        ",
@@ -86,11 +87,11 @@ pub(super) fn draw_config(frame: &mut Frame, app: &mut App) {
                     ));
                 }
                 ListItem::new(Line::from(spans))
-            } else if fi == 2 || fi == 3 {
-                let value = if fi == 2 {
-                    app.config.default_mode.to_string()
-                } else {
-                    app.config.banner_style.to_string()
+            } else if (2..=4).contains(&fi) {
+                let value = match fi {
+                    2 => app.config.default_mode.to_string(),
+                    3 => app.config.banner_style.to_string(),
+                    _ => app.config.podcast_sort.to_string(),
                 };
                 ListItem::new(Line::from(vec![
                     Span::styled(label.to_string(), Style::default().fg(label_color)),

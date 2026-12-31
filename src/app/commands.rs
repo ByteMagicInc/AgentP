@@ -4,7 +4,7 @@ use ratatui::widgets::ListState;
 
 use super::keymap::{
     Action, Binding, CONFIG_BACK, GO_TO_CONFIG, GO_TO_EPISODE, OPEN_PODCAST_FOLDER, QUIT,
-    REFRESH_FEEDS, REORDER_PODCASTS, SEARCH_EPISODES, TOGGLE_HINT_BAR,
+    REFRESH_FEEDS, REORDER_PODCASTS, SEARCH_EPISODES, TOGGLE_HINT_BAR, TOGGLE_PODCAST_SORT,
 };
 use super::state::{App, Screen};
 
@@ -148,6 +148,14 @@ pub static COMMANDS: &[CommandEntry] = &[
     },
     CommandEntry {
         category: "podcast",
+        description: "sort by latest update or manual order",
+        description_podcast_list: None,
+        shortcut: Some(&TOGGLE_PODCAST_SORT),
+        action: Action::TogglePodcastSort,
+        hide_on: SCREENS_EXCEPT_PODCAST_LIST,
+    },
+    CommandEntry {
+        category: "podcast",
         description: "move podcast up",
         description_podcast_list: None,
         shortcut: Some(&REORDER_PODCASTS),
@@ -203,11 +211,13 @@ pub fn palette_command_visible(screen: Screen, cmd: &CommandEntry) -> bool {
 
 impl App {
     /// Whether the palette lists `cmd` now: visible on this screen, and its action
-    /// able to act — search and go-to need a loaded, non-empty episode list.
+    /// able to act — search and go-to need a loaded, non-empty episode list, and
+    /// moving a podcast needs the manual order.
     fn palette_command_offered(&self, cmd: &CommandEntry) -> bool {
         palette_command_visible(self.screen, cmd)
             && match cmd.action {
                 Action::SearchEpisodes | Action::JumpToEpisode => self.episode_prompt_available(),
+                Action::MovePodcastUp | Action::MovePodcastDown => self.podcasts_in_manual_order(),
                 _ => true,
             }
     }

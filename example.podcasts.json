@@ -19,7 +19,7 @@
       "trim_silences": false,
       "level_volume": false,
       "mark_speed": false,
-      "simultaneous_downloads": 3
+      "simultaneous_downloads": 1
     },
     {
       "name": "AI Explained",
@@ -40,7 +40,7 @@
       "trim_silences": false,
       "level_volume": false,
       "mark_speed": false,
-      "simultaneous_downloads": 3
+      "simultaneous_downloads": 1
     },
     {
       "name": "Latent Space",
@@ -61,7 +61,7 @@
       "trim_silences": false,
       "level_volume": false,
       "mark_speed": false,
-      "simultaneous_downloads": 3
+      "simultaneous_downloads": 1
     },
     {
       "name": "The Startup Ideas Podcast",
@@ -82,7 +82,7 @@
       "trim_silences": false,
       "level_volume": false,
       "mark_speed": false,
-      "simultaneous_downloads": 3
+      "simultaneous_downloads": 1
     },
     {
       "name": "Limitless by Bankless",
@@ -103,7 +103,7 @@
       "trim_silences": false,
       "level_volume": false,
       "mark_speed": false,
-      "simultaneous_downloads": 3
+      "simultaneous_downloads": 1
     },
     {
       "name": "80,000 Hours Podcast",
@@ -124,7 +124,7 @@
       "trim_silences": false,
       "level_volume": false,
       "mark_speed": false,
-      "simultaneous_downloads": 3
+      "simultaneous_downloads": 1
     },
     {
       "name": "Dwarkesh Podcast",
@@ -145,7 +145,7 @@
       "trim_silences": false,
       "level_volume": false,
       "mark_speed": false,
-      "simultaneous_downloads": 3
+      "simultaneous_downloads": 1
     },
     {
       "name": "LessWrong posts by Zvi Mowshowitz",
@@ -166,7 +166,7 @@
       "trim_silences": false,
       "level_volume": false,
       "mark_speed": false,
-      "simultaneous_downloads": 3
+      "simultaneous_downloads": 1
     },
     {
       "name": "State of Agentic Coding",
@@ -187,7 +187,7 @@
       "trim_silences": false,
       "level_volume": false,
       "mark_speed": false,
-      "simultaneous_downloads": 3
+      "simultaneous_downloads": 1
     },
     {
       "name": "The Cognitive Revolution",
@@ -208,7 +208,7 @@
       "trim_silences": false,
       "level_volume": false,
       "mark_speed": false,
-      "simultaneous_downloads": 3
+      "simultaneous_downloads": 1
     },
     {
       "name": "Doom Debates",
@@ -229,7 +229,7 @@
       "trim_silences": false,
       "level_volume": false,
       "mark_speed": false,
-      "simultaneous_downloads": 3
+      "simultaneous_downloads": 1
     },
     {
       "name": "Nerd Snipe with Theo and Ben",
@@ -250,7 +250,7 @@
       "trim_silences": false,
       "level_volume": false,
       "mark_speed": false,
-      "simultaneous_downloads": 3
+      "simultaneous_downloads": 1
     },
     {
       "name": "AXRP",
@@ -271,7 +271,7 @@
       "trim_silences": false,
       "level_volume": false,
       "mark_speed": false,
-      "simultaneous_downloads": 3
+      "simultaneous_downloads": 1
     },
     {
       "name": "Machine Learning Street Talk (MLST)",
@@ -292,7 +292,7 @@
       "trim_silences": false,
       "level_volume": false,
       "mark_speed": false,
-      "simultaneous_downloads": 3
+      "simultaneous_downloads": 1
     },
     {
       "name": "Into AI Safety",
@@ -313,7 +313,7 @@
       "trim_silences": false,
       "level_volume": false,
       "mark_speed": false,
-      "simultaneous_downloads": 3
+      "simultaneous_downloads": 1
     },
     {
       "name": "Tech Brew Ride Home",
@@ -334,7 +334,7 @@
       "trim_silences": false,
       "level_volume": false,
       "mark_speed": false,
-      "simultaneous_downloads": 3
+      "simultaneous_downloads": 1
     },
     {
       "name": "Lex Fridman Podcast",
@@ -355,7 +355,7 @@
       "trim_silences": false,
       "level_volume": false,
       "mark_speed": false,
-      "simultaneous_downloads": 3
+      "simultaneous_downloads": 1
     },
     {
       "name": "The Pragmatic Engineer",
@@ -376,7 +376,7 @@
       "trim_silences": false,
       "level_volume": false,
       "mark_speed": false,
-      "simultaneous_downloads": 3
+      "simultaneous_downloads": 1
     },
     {
       "name": "Changelog",
@@ -397,7 +397,7 @@
       "trim_silences": false,
       "level_volume": false,
       "mark_speed": false,
-      "simultaneous_downloads": 3
+      "simultaneous_downloads": 1
     },
     {
       "name": "Merge Conflict",
@@ -418,7 +418,7 @@
       "trim_silences": false,
       "level_volume": false,
       "mark_speed": false,
-      "simultaneous_downloads": 3
+      "simultaneous_downloads": 1
     },
     {
       "name": "Syntax",
@@ -439,7 +439,7 @@
       "trim_silences": false,
       "level_volume": false,
       "mark_speed": false,
-      "simultaneous_downloads": 3
+      "simultaneous_downloads": 1
     },
     {
       "name": "On The Brink",
@@ -460,7 +460,7 @@
       "trim_silences": false,
       "level_volume": false,
       "mark_speed": false,
-      "simultaneous_downloads": 3
+      "simultaneous_downloads": 1
     },
     {
       "name": "Bankless",
@@ -481,7 +481,7 @@
       "trim_silences": false,
       "level_volume": false,
       "mark_speed": false,
-      "simultaneous_downloads": 3
+      "simultaneous_downloads": 1
     },
     {
       "name": "Committing High Reason",
@@ -502,7 +502,7 @@
       "trim_silences": false,
       "level_volume": false,
       "mark_speed": false,
-      "simultaneous_downloads": 3
+      "simultaneous_downloads": 1
     },
     {
       "name": "The Twenty Minute VC",
@@ -523,7 +523,7 @@
       "trim_silences": false,
       "level_volume": false,
       "mark_speed": false,
-      "simultaneous_downloads": 3
+      "simultaneous_downloads": 1
     },
     {
       "name": "Acquired",
@@ -544,7 +544,7 @@
       "trim_silences": false,
       "level_volume": false,
       "mark_speed": false,
-      "simultaneous_downloads": 3
+      "simultaneous_downloads": 1
     },
     {
       "name": "Stepchange",
@@ -565,7 +565,7 @@
       "trim_silences": false,
       "level_volume": false,
       "mark_speed": false,
-      "simultaneous_downloads": 3
+      "simultaneous_downloads": 1
     },
     {
       "name": "Empires - An Asian Business Podcast",
@@ -586,7 +586,7 @@
       "trim_silences": false,
       "level_volume": false,
       "mark_speed": false,
-      "simultaneous_downloads": 3
+      "simultaneous_downloads": 1
     }
   ]
 }

@@ -329,7 +329,7 @@ mod tests {
         let rows = drawn_rows(100, 40, |frame| draw_podcast_editor(frame, &mut app));
         assert!(
             rows.iter()
-                .any(|row| row.contains("Simultaneous Downloads") && row.contains("< 4 >")),
+                .any(|row| row.contains("Simultaneous Downloads") && row.contains("< 2 >")),
             "{}",
             rows.join("\n")
         );

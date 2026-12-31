@@ -6,6 +6,17 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- The podcast list can show the most recently updated podcast first, and opens that way. Press `s` to switch between latest first and your manual order, or set **Podcast Sort** in the config menu, `podcast_sort` in `config.json`, or `agentp config set --podcast-sort`. Your saved order and the podcast numbers do not change.
+
+### Changed
+
+- New podcasts download 1 episode at a time by default, down from 3. Existing podcasts, and a saved **New Podcast Defaults** template, keep their setting.
+- The podcast and episode lists show dates from the last 30 days as `Today`, `Yesterday`, `5 days ago` or `3 weeks ago`.
+- When you add a podcast, **Use metadata from RSS feed** is now the first choice and starts highlighted, and is no longer marked experimental. `1` now picks it and `2` picks **Manual**; the arrow keys and `Enter` work too.
+- `Shift+↑` / `Shift+↓` reorder podcasts only in manual order.
+
 ## [0.5.2] - 2026-12-22
 
 ### Added

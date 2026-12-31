@@ -72,6 +72,8 @@ fn podcast_row<'a>(
     PodcastRow { name, latest, date }
 }
 
+/// Each row's number is the podcast's place in the saved order, the number
+/// `--podcast` takes, so it stays with the podcast when the list is sorted.
 pub(super) fn draw_podcast_list(frame: &mut Frame, app: &mut App) {
     let has_notice = app.config_notice.is_some();
 
@@ -133,12 +135,11 @@ pub(super) fn draw_podcast_list(frame: &mut Frame, app: &mut App) {
         styled_block("Podcasts").inner(chunks[2]),
     );
     let items: Vec<ListItem> = app
-        .config
-        .podcasts
+        .podcast_order
         .iter()
-        .enumerate()
         .skip(visible.start)
         .take(visible.len())
+        .filter_map(|&i| Some((i, app.config.podcasts.get(i)?)))
         .map(|(i, podcast)| {
             let (latest_title, latest_date) = app
                 .latest_episodes
@@ -185,7 +186,7 @@ pub(super) fn draw_podcast_list(frame: &mut Frame, app: &mut App) {
     let scrollbar =
         Scrollbar::new(ScrollbarOrientation::VerticalRight).style(Style::default().fg(BORDER));
     let mut scrollbar_state =
-        ScrollbarState::new(item_count).position(app.selected_podcast_index());
+        ScrollbarState::new(item_count).position(app.podcast_list_state.selected().unwrap_or(0));
     frame.render_stateful_widget(
         scrollbar,
         chunks[2].inner(Margin {
@@ -226,7 +227,7 @@ pub(super) fn draw_podcast_list(frame: &mut Frame, app: &mut App) {
 mod tests {
     use ratatui::{Terminal, backend::TestBackend};
 
-    use crate::podcast::{BannerStyle, Config, DefaultMode, Podcast};
+    use crate::podcast::{BannerStyle, Config, DefaultMode, Podcast, PodcastSort};
 
     use super::*;
 
@@ -314,6 +315,7 @@ mod tests {
             default_podcast: Podcast::default(),
             default_mode: DefaultMode::default(),
             banner_style: BannerStyle::default(),
+            podcast_sort: PodcastSort::default(),
         };
         let mut app = App::new(config, None);
         app.latest_episodes = podcasts
@@ -333,6 +335,26 @@ mod tests {
                     .collect::<String>()
             })
             .collect()
+    }
+
+    #[test]
+    fn a_sorted_list_moves_rows_but_keeps_each_podcasts_saved_number() {
+        let mut app = crate::app::test_app_one_podcast();
+        app.config.podcasts.push(Podcast {
+            name: "Fresh".into(),
+            feed_url: "http://example.com/2".into(),
+            ..Podcast::default()
+        });
+        app.latest_episodes = vec![None; 2];
+        app.rebuild_podcast_order_at_row(0);
+        let date = "Tue, 10 Mar 2026 10:00:00 +0000".to_string();
+        app.set_latest_episode("http://example.com/2", ("Ep".into(), Some(date)));
+        app.latest_episodes_settled();
+
+        let rows = super::super::drawn_rows(100, 40, |frame| draw_podcast_list(frame, &mut app));
+        let row_of = |text: &str| rows.iter().position(|row| row.contains(text)).unwrap();
+        assert!(row_of("2  Fresh") < row_of("1  Pod1"));
+        assert!(rows[row_of("Fresh")].contains("Mar 10, 2026"));
     }
 
     #[test]

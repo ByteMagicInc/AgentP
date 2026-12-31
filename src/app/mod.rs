@@ -7,6 +7,7 @@ mod config_screen;
 mod episode_filter;
 mod keymap;
 mod podcast_editor;
+mod podcast_order;
 mod state;
 
 pub use about::*;

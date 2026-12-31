@@ -525,6 +525,7 @@ fn run_config(command: ConfigCommand) -> Result<()> {
             println!("download_dir:   {}", config.download_dir_location);
             println!("default_mode:   {}", config.default_mode);
             println!("banner_style:   {}", config.banner_style);
+            println!("podcast_sort:   {}", config.podcast_sort);
             println!("podcasts:       {}", config.podcasts.len());
             println!();
             println!("Default podcast template:");
@@ -592,6 +593,9 @@ fn run_config(command: ConfigCommand) -> Result<()> {
             }
             if let Some(style) = args.banner_style {
                 config.banner_style = style;
+            }
+            if let Some(sort) = args.podcast_sort {
+                config.podcast_sort = sort;
             }
             let template_before = config.default_podcast.audio_effects();
             let template = &mut config.default_podcast;

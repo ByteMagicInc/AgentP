@@ -131,6 +131,7 @@ pub enum Action {
     OpenRepository,
     MovePodcastUp,
     MovePodcastDown,
+    TogglePodcastSort,
 
     PodcastUp,
     PodcastDown,
@@ -189,7 +190,10 @@ pub enum Action {
     EditorConfirmCancel,
 
     WizardChooseManual,
-    WizardPrepopulate,
+    WizardUseFeed,
+    WizardModeUp,
+    WizardModeDown,
+    WizardModeConfirm,
     WizardCancelModeSelect,
     WizardCancelFetch,
     WizardTextNext,
@@ -419,6 +423,10 @@ fn wizard_past_first_step(app: &App) -> bool {
     app.add_podcast.step > 0
 }
 
+fn podcast_sort_label(app: &App) -> &'static str {
+    app.config.podcast_sort.label()
+}
+
 fn sort_order_label(app: &App) -> &'static str {
     app.sort_order.label()
 }
@@ -545,6 +553,14 @@ pub static REORDER_PODCASTS: Binding = Binding {
         (Key::shift(KeyCode::Up), Action::MovePodcastUp),
         (Key::shift(KeyCode::Down), Action::MovePodcastDown),
     ],
+    enabled: Some(App::podcasts_in_manual_order),
+    hint_when: None,
+};
+
+pub static TOGGLE_PODCAST_SORT: Binding = Binding {
+    display: None,
+    label: Some(HintLabel::Dynamic(podcast_sort_label)),
+    keys: &[(Key::ch('s'), Action::TogglePodcastSort)],
     enabled: None,
     hint_when: None,
 };
@@ -986,24 +1002,44 @@ static WIZARD_CANCEL_FETCH: Binding = Binding {
     hint_when: None,
 };
 
+static WIZARD_NAVIGATE_MODES: Binding = Binding {
+    display: Some("↑/↓"),
+    label: Some(HintLabel::Static("Navigate")),
+    keys: &[
+        (Key::plain(KeyCode::Up), Action::WizardModeUp),
+        (Key::ch('k'), Action::WizardModeUp),
+        (Key::plain(KeyCode::Down), Action::WizardModeDown),
+        (Key::ch('j'), Action::WizardModeDown),
+    ],
+    enabled: None,
+    hint_when: None,
+};
+
+static WIZARD_CONFIRM_MODE: Binding = Binding {
+    display: None,
+    label: Some(HintLabel::Static("Select")),
+    keys: &[(Key::plain(KeyCode::Enter), Action::WizardModeConfirm)],
+    enabled: None,
+    hint_when: None,
+};
+
 static WIZARD_MANUAL: Binding = Binding {
-    display: Some("1/m"),
+    display: Some("2/m"),
     label: Some(HintLabel::Static("Manual")),
     keys: &[
-        (Key::ch('1'), Action::WizardChooseManual),
+        (Key::ch('2'), Action::WizardChooseManual),
         (Key::ch('m'), Action::WizardChooseManual),
     ],
     enabled: None,
     hint_when: None,
 };
 
-static WIZARD_PREPOPULATE: Binding = Binding {
-    display: Some("2/p"),
-    label: Some(HintLabel::Static("Prepopulate from feed")),
+static WIZARD_USE_FEED: Binding = Binding {
+    display: Some("1/p"),
+    label: Some(HintLabel::Static("Use RSS metadata")),
     keys: &[
-        (Key::ch('2'), Action::WizardPrepopulate),
-        (Key::ch('p'), Action::WizardPrepopulate),
-        (Key::plain(KeyCode::Enter), Action::WizardPrepopulate),
+        (Key::ch('1'), Action::WizardUseFeed),
+        (Key::ch('p'), Action::WizardUseFeed),
     ],
     enabled: None,
     hint_when: None,
@@ -1094,6 +1130,7 @@ static PODCAST_LIST_BINDINGS: &[&Binding] = &[
     &COMMAND_PALETTE,
     &GO_TO_CONFIG,
     &QUIT,
+    &TOGGLE_PODCAST_SORT,
     &REORDER_PODCASTS,
     &OPEN_PODCAST_FOLDER,
     &EDIT_SELECTED_PODCAST,
@@ -1192,8 +1229,13 @@ static EDITOR_DISCARD_CONFIRM_BINDINGS: &[&Binding] = &[
 
 static WIZARD_LOADING_BINDINGS: &[&Binding] = &[&WIZARD_CANCEL_FETCH];
 
-static WIZARD_MODE_SELECT_BINDINGS: &[&Binding] =
-    &[&WIZARD_MANUAL, &WIZARD_PREPOPULATE, &WIZARD_MODE_BACK];
+static WIZARD_MODE_SELECT_BINDINGS: &[&Binding] = &[
+    &WIZARD_NAVIGATE_MODES,
+    &WIZARD_CONFIRM_MODE,
+    &WIZARD_USE_FEED,
+    &WIZARD_MANUAL,
+    &WIZARD_MODE_BACK,
+];
 
 static WIZARD_TEXT_BINDINGS: &[&Binding] = &[
     &TYPE_TO_EDIT,
@@ -1456,8 +1498,9 @@ mod tests {
 
     #[test]
     fn podcast_list_hints() {
+        let mut app = test_app();
         assert_hints(
-            &test_app(),
+            &app,
             &[
                 ("↑/↓", "Navigate"),
                 ("Enter", "Select"),
@@ -1465,6 +1508,26 @@ mod tests {
                 ("Ctrl+K", "Command Palette"),
                 ("c", "Config"),
                 ("q", "Quit"),
+                ("s", "Latest first"),
+                ("o", "Open folder"),
+                ("e", "Edit"),
+                ("D", "Delete"),
+            ],
+        );
+        let shift_up = press_with(KeyCode::Up, KeyModifiers::SHIFT);
+        assert_eq!(resolve_context(&app, &shift_up), None);
+
+        app.set_podcast_sort(crate::podcast::PodcastSort::Manual);
+        assert_hints(
+            &app,
+            &[
+                ("↑/↓", "Navigate"),
+                ("Enter", "Select"),
+                ("r", "Refresh"),
+                ("Ctrl+K", "Command Palette"),
+                ("c", "Config"),
+                ("q", "Quit"),
+                ("s", "Manual order"),
                 ("Shift+↑/↓", "Reorder"),
                 ("o", "Open folder"),
                 ("e", "Edit"),
@@ -1736,8 +1799,10 @@ mod tests {
         assert_hints(
             &app,
             &[
-                ("1/m", "Manual"),
-                ("2/p", "Prepopulate from feed"),
+                ("↑/↓", "Navigate"),
+                ("Enter", "Select"),
+                ("1/p", "Use RSS metadata"),
+                ("2/m", "Manual"),
                 ("Esc", "Back"),
             ],
         );
@@ -1836,7 +1901,8 @@ mod tests {
 
     #[test]
     fn shift_arrows_reorder_where_plain_arrows_navigate() {
-        let app = test_app();
+        let mut app = test_app();
+        app.set_podcast_sort(crate::podcast::PodcastSort::Manual);
         assert_eq!(
             resolve_context(&app, &press(KeyCode::Up)),
             Some(Action::PodcastUp)

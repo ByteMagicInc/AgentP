@@ -17,15 +17,31 @@ use crossterm::{
 use ratatui::Terminal;
 use ratatui::prelude::CrosstermBackend;
 use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 
-use crate::app::{self, Action, App, KeyContext, Screen};
+use crate::app::{self, Action, App, KeyContext, Screen, WizardMode};
 use crate::podcast::{
     self, download_selected_episodes, download_selected_episodes_with_targets, fetch_feed,
     fetch_feed_metadata, get_last_podcast_name,
 };
 use crate::ui;
 
-type LatestRx = mpsc::UnboundedReceiver<(String, (String, Option<String>))>;
+/// What the latest-episode fetches report.
+enum LatestUpdate {
+    Episode {
+        feed_url: String,
+        latest: (String, Option<String>),
+    },
+    /// Sort by what has arrived: every feed has answered or failed, or the slow
+    /// ones have had [`LATEST_SORT_DELAY`].
+    Settled,
+}
+
+/// How long the podcast list waits for slow feeds before it sorts without them.
+/// It sorts again once they answer or fail.
+const LATEST_SORT_DELAY: Duration = Duration::from_secs(5);
+
+type LatestRx = mpsc::UnboundedReceiver<LatestUpdate>;
 type EpisodesRx = mpsc::UnboundedReceiver<(String, Result<podcast::FetchedFeed, String>)>;
 type DownloadRx = mpsc::UnboundedReceiver<podcast::DownloadEvent>;
 type FeedInfoRx = mpsc::UnboundedReceiver<Result<podcast::FeedMetadata, String>>;
@@ -68,6 +84,7 @@ fn insert_pasted(app: &mut App, context: KeyContext, text: &str) {
 
 fn spawn_latest_fetches(app: &App) -> LatestRx {
     let (tx, rx) = mpsc::unbounded_channel();
+    let mut fetches = JoinSet::new();
     for podcast in &app.config.podcasts {
         let tx = tx.clone();
         let feed_url = podcast.feed_url.clone();
@@ -76,17 +93,32 @@ fn spawn_latest_fetches(app: &App) -> LatestRx {
             continue;
         }
         let key = feed_url.clone();
-        tokio::spawn(async move {
+        fetches.spawn(async move {
             let p = podcast::Podcast {
                 name,
                 feed_url,
                 ..podcast::Podcast::default()
             };
-            if let Ok(title) = get_last_podcast_name(&p).await {
-                let _ = tx.send((key, title));
+            if let Ok(latest) = get_last_podcast_name(&p).await {
+                let _ = tx.send(LatestUpdate::Episode {
+                    feed_url: key,
+                    latest,
+                });
             }
         });
     }
+    tokio::spawn(async move {
+        let all_answered = async { while fetches.join_next().await.is_some() {} };
+        tokio::pin!(all_answered);
+        if tokio::time::timeout(LATEST_SORT_DELAY, &mut all_answered)
+            .await
+            .is_err()
+        {
+            let _ = tx.send(LatestUpdate::Settled);
+            all_answered.await;
+        }
+        let _ = tx.send(LatestUpdate::Settled);
+    });
     rx
 }
 
@@ -257,6 +289,9 @@ fn dispatch_action(app: &mut App, action: Action, channels: &mut Channels) {
                 let _ = app.move_podcast_down();
             }
         }
+        Action::TogglePodcastSort => {
+            let _ = app.toggle_podcast_sort();
+        }
 
         Action::PodcastUp => app.move_up(),
         Action::PodcastDown => app.move_down(),
@@ -419,7 +454,17 @@ fn dispatch_action(app: &mut App, action: Action, channels: &mut Channels) {
         }
 
         Action::WizardChooseManual => app.add_podcast_choose_manual(),
-        Action::WizardPrepopulate => {
+        Action::WizardModeUp => app.add_podcast.mode_choice = WizardMode::Feed,
+        Action::WizardModeDown => app.add_podcast.mode_choice = WizardMode::Manual,
+        Action::WizardModeConfirm => {
+            let chosen = match app.add_podcast.mode_choice {
+                WizardMode::Feed => Action::WizardUseFeed,
+                WizardMode::Manual => Action::WizardChooseManual,
+            };
+            dispatch_action(app, chosen, channels);
+        }
+        Action::WizardUseFeed => {
+            app.add_podcast.mode_choice = WizardMode::Feed;
             app.add_podcast.mode_select = false;
             app.add_podcast.loading_feed_info = true;
             app.add_podcast.feed_error = None;
@@ -515,7 +560,7 @@ fn handle_key(app: &mut App, key: KeyEvent, channels: &mut Channels) -> bool {
             app.config = new_config;
             clear_feed_cache(app, channels);
             app.latest_episodes = vec![None; app.config.podcasts.len()];
-            app.podcast_list_state = ratatui::widgets::ListState::default().with_selected(Some(0));
+            app.rebuild_podcast_order_at_row(0);
             channels.latest = spawn_latest_fetches(app);
         }
         if key.code != KeyCode::Char('c') {
@@ -542,15 +587,10 @@ fn handle_key(app: &mut App, key: KeyEvent, channels: &mut Channels) -> bool {
     true
 }
 
-fn apply_latest_update(app: &mut App, feed_url: String, latest_episode: (String, Option<String>)) {
-    if let Some(index) = app
-        .config
-        .podcasts
-        .iter()
-        .position(|podcast| podcast.feed_url == feed_url)
-        && index < app.latest_episodes.len()
-    {
-        app.latest_episodes[index] = Some(latest_episode);
+fn apply_latest_update(app: &mut App, update: LatestUpdate) {
+    match update {
+        LatestUpdate::Episode { feed_url, latest } => app.set_latest_episode(&feed_url, latest),
+        LatestUpdate::Settled => app.latest_episodes_settled(),
     }
 }
 
@@ -618,8 +658,8 @@ fn drain_pending(
 ) -> Result<bool> {
     let mut dirty = false;
 
-    while let Ok((feed_url, latest_episode)) = channels.latest.try_recv() {
-        apply_latest_update(app, feed_url, latest_episode);
+    while let Ok(update) = channels.latest.try_recv() {
+        apply_latest_update(app, update);
         dirty = true;
     }
 
@@ -753,8 +793,8 @@ pub async fn run(config: podcast::Config, config_notice: Option<String>) -> Resu
                         None => bail!("terminal input stream closed unexpectedly"),
                     }
                 }
-                Some((feed_url, latest_episode)) = channels.latest.recv() => {
-                    apply_latest_update(&mut app, feed_url, latest_episode);
+                Some(update) = channels.latest.recv() => {
+                    apply_latest_update(&mut app, update);
                     dirty = true;
                 }
                 Some((feed_url, episode_result)) = channels.episodes.recv() => {
@@ -901,6 +941,40 @@ mod tests {
             Err("network error".into()),
         );
         assert!(app.episode_load_error.is_none());
+    }
+
+    #[tokio::test]
+    async fn latest_fetches_settle_even_when_every_feed_fails() {
+        let mut app = app::test_app_one_podcast();
+        app.config.podcasts[0].feed_url = "not a url".into();
+        let mut latest = spawn_latest_fetches(&app);
+        assert!(matches!(latest.recv().await, Some(LatestUpdate::Settled)));
+        assert!(latest.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn enter_runs_the_highlighted_add_podcast_choice() {
+        let mut app = app::test_app_one_podcast();
+        app.enter_add_podcast();
+        app.add_podcast.text_buffer = "not a url".into();
+        assert!(app.add_podcast_enter_mode_select());
+        let mut channels = Channels {
+            latest: mpsc::unbounded_channel().1,
+            episodes: mpsc::unbounded_channel().1,
+            downloads: mpsc::unbounded_channel().1,
+            feed_info: mpsc::unbounded_channel().1,
+        };
+
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        handle_key(&mut app, enter, &mut channels);
+        assert!(app.add_podcast.loading_feed_info);
+
+        app.add_podcast_cancel_fetch();
+        let down = KeyEvent::new(KeyCode::Down, KeyModifiers::NONE);
+        handle_key(&mut app, down, &mut channels);
+        handle_key(&mut app, enter, &mut channels);
+        assert!(!app.add_podcast.loading_feed_info);
+        assert_eq!(app.add_podcast.step, 1);
     }
 
     #[tokio::test]

@@ -1,7 +1,6 @@
 //! Multistep wizard for adding a new podcast.
 
 use anyhow::{Result, bail};
-use ratatui::widgets::ListState;
 
 use crate::podcast::{Podcast, sanitize_filename, save_config};
 
@@ -147,15 +146,26 @@ pub const WIZARD_STEPS: &[WizardStep] = &[
     },
 ];
 
+/// How the wizard fills in the podcast's details, in the order the choice
+/// overlay lists them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum WizardMode {
+    #[default]
+    Feed,
+    Manual,
+}
+
 /// UI state for the add-podcast wizard.
 pub struct AddPodcastState {
     pub step: usize,
     pub podcast: Podcast,
     pub text_buffer: String,
     pub loading_feed_info: bool,
-    /// true while the Manual / Prepopulate choice overlay is shown.
+    /// true while the feed metadata / Manual choice overlay is shown.
     pub mode_select: bool,
-    /// Why the last Prepopulate fetch failed; shown on the mode-select overlay.
+    /// The highlighted choice on that overlay, which `Enter` runs.
+    pub mode_choice: WizardMode,
+    /// Why the last feed metadata fetch failed; shown on the mode-select overlay.
     pub feed_error: Option<String>,
 }
 
@@ -171,6 +181,7 @@ impl App {
             text_buffer: String::new(),
             loading_feed_info: false,
             mode_select: false,
+            mode_choice: WizardMode::default(),
             feed_error: None,
         };
         self.screen = Screen::AddPodcast;
@@ -219,6 +230,7 @@ impl App {
         }
         self.add_podcast.podcast.feed_url = self.add_podcast.text_buffer.clone();
         self.add_podcast.mode_select = true;
+        self.add_podcast.mode_choice = WizardMode::default();
         true
     }
 
@@ -321,9 +333,7 @@ impl App {
         save_config(&self.config)?;
         let count = self.config.podcasts.len();
         self.latest_episodes = vec![None; count];
-        let mut ls = ListState::default();
-        ls.select(Some(count.saturating_sub(1)));
-        self.podcast_list_state = ls;
+        self.rebuild_podcast_order(count - 1);
         self.screen = Screen::PodcastList;
         Ok(())
     }
@@ -462,6 +472,7 @@ mod tests {
         app.add_podcast.text_buffer = "https://example.com/feed.rss".into();
         assert!(app.add_podcast_enter_mode_select());
         assert!(app.add_podcast.mode_select);
+        assert_eq!(app.add_podcast.mode_choice, WizardMode::Feed);
         assert_eq!(
             app.add_podcast.podcast.feed_url,
             "https://example.com/feed.rss"
@@ -551,7 +562,7 @@ mod tests {
             app.add_podcast.step, 18,
             "Mark Speed is skipped at 1.0x, so Simultaneous Downloads comes next"
         );
-        app.add_podcast_step_field(-1);
+        app.add_podcast_step_field(1);
         assert_eq!(app.add_podcast.podcast.simultaneous_downloads.get(), 2);
 
         assert!(!app.add_podcast_next());
