@@ -6,6 +6,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.5.3] - 2026-12-31
+
 ### Added
 
 - The podcast list can show the podcast with the newest episode first, and opens that way. Press `s` to switch between latest first and your manual order, or set **Podcast Sort** in the config menu, `podcast_sort` in `config.json`, or `agentp config set --podcast-sort`. Your saved order and the podcast numbers do not change.
